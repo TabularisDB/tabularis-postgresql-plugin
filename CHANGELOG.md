@@ -70,6 +70,20 @@
 
 ### Fixed
 
+- A query that ends in a comment is now paginated correctly (#204). The paging
+  clause was appended to the end of the text, so after a trailing `-- note` it
+  sat inside the comment, PostgreSQL ignored it, and every page returned the
+  first rows with `has_more` still true: an export of such a query repeated
+  the first page until cancelled. Pagination now reads the query with a lexer
+  that knows `--` and nested `/* */` comments, strings (including `E'..'`),
+  quoted identifiers and dollar quotes, and treats every non-ASCII character
+  as part of a name, as PostgreSQL does. Comments after the code move after
+  the paging clause. When a line comment sits before the user's own
+  `LIMIT`/`OFFSET`, the clause starts on a new line so the comment cannot
+  swallow it. That trailing `LIMIT`/`OFFSET` is found even when a comment
+  follows it, and `LIMIT +5` (a signed number) is still read. A `LIMIT ALL`,
+  `FETCH FIRST`, or `OFFSET` written before `LIMIT` is still not understood
+  and PostgreSQL rejects the doubled clause, as before.
 - A very large `limit` or `page` no longer breaks a paginated query. The page
   size plus one and the page offset were computed in 32 bits: a debug build
   panicked and left the request unanswered, and a release build wrapped to
