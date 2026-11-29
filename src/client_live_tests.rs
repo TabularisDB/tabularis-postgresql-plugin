@@ -3513,6 +3513,8 @@ async fn pages_of_a_query_with_a_trailing_comment_walk_the_whole_result() {
         "SELECT g AS id FROM generate_series(1,25) g ORDER BY g\n-- export",
         "SELECT g AS id FROM generate_series(1,25) g ORDER BY g /* export */",
         "SELECT g AS id FROM generate_series(1,25) g ORDER BY g LIMIT 20 -- cap",
+        "SELECT g AS id FROM generate_series(1,25) g ORDER BY g -- sorted \nLIMIT 20",
+        "SELECT g AS id FROM generate_series(1,25) g ORDER BY g LIMIT +20",
     ] {
         let mut ids = Vec::new();
         for page in 1..=10_u64 {
@@ -3538,7 +3540,13 @@ async fn pages_of_a_query_with_a_trailing_comment_walk_the_whole_result() {
                 break;
             }
         }
-        let expected: Vec<i64> = (1..=if query.contains("LIMIT 20") { 20 } else { 25 }).collect();
+        let expected: Vec<i64> = (1
+            ..=if query.contains("LIMIT 20") || query.contains("LIMIT +20") {
+                20
+            } else {
+                25
+            })
+            .collect();
         assert_eq!(ids, expected, "{query}");
     }
 }

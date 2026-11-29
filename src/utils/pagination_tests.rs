@@ -265,3 +265,189 @@ fn a_dollar_tag_cannot_start_with_a_digit() {
     let sql = build_paginated_query("SELECT $1$ -- x $1$ y", 10, 1);
     assert_eq!(sql, "SELECT $1$ LIMIT 11 OFFSET 0 -- x $1$ y");
 }
+
+// PR #208 review round: findings found by the ensemble, each pinned here.
+
+#[test]
+fn trailing_whitespace_after_a_comment_does_not_hide_the_newline_before_the_clause() {
+    for (query, expected) in [
+        (
+            "SELECT 1 -- note \nLIMIT 5",
+            "SELECT 1 -- note\nLIMIT 5 OFFSET 0",
+        ),
+        (
+            "SELECT 1 -- note\t\nOFFSET 3",
+            "SELECT 1 -- note\nLIMIT 12 OFFSET 3",
+        ),
+        (
+            "SELECT 1 -- note   \r\nLIMIT 5 OFFSET 2",
+            "SELECT 1 -- note\nLIMIT 5 OFFSET 2",
+        ),
+        (
+            "SELECT 1 -- a \n-- b  \nLIMIT 5",
+            "SELECT 1 -- a \n-- b\nLIMIT 5 OFFSET 0",
+        ),
+    ] {
+        let sql = build_paginated_query(query, 11, 1);
+        assert_eq!(sql, expected, "{query:?}");
+    }
+}
+
+#[test]
+fn a_plus_sign_before_the_user_limit_or_offset_number_is_still_recognised() {
+    assert_eq!(
+        build_paginated_query("SELECT * FROM t LIMIT +5", 10, 1),
+        "SELECT * FROM t LIMIT 5 OFFSET 0"
+    );
+    assert_eq!(
+        build_paginated_query("SELECT * FROM t LIMIT + 5 OFFSET +2", 10, 2),
+        "SELECT * FROM t LIMIT 0 OFFSET 12"
+    );
+    assert_eq!(
+        build_paginated_query("SELECT * FROM t LIMIT +5 -- cap", 10, 1),
+        "SELECT * FROM t LIMIT 5 OFFSET 0 -- cap"
+    );
+}
+
+#[test]
+fn a_plus_that_is_part_of_an_expression_is_not_a_signed_number() {
+    // `LIMIT 5 + 1` is an expression, not `LIMIT <n>`; it is left alone.
+    let sql = build_paginated_query("SELECT * FROM t LIMIT 5 + 1", 10, 1);
+    assert_eq!(sql, "SELECT * FROM t LIMIT 5 + 1 LIMIT 11 OFFSET 0");
+    let sql = build_paginated_query("SELECT a + 5 FROM t", 10, 1);
+    assert_eq!(sql, "SELECT a + 5 FROM t LIMIT 11 OFFSET 0");
+}
+
+#[test]
+fn non_ascii_characters_are_identifier_characters_as_in_postgresql() {
+    // PostgreSQL treats every non-ASCII character as part of an identifier, so
+    // `a€$$` is one name and the `--` after it is a real comment.
+    let sql = build_paginated_query("SELECT g AS a€$$ FROM t ORDER BY g -- note", 10, 1);
+    assert_eq!(
+        sql,
+        "SELECT g AS a€$$ FROM t ORDER BY g LIMIT 11 OFFSET 0 -- note"
+    );
+    // ...and a non-ASCII dollar-quote tag is a tag.
+    let sql = build_paginated_query("SELECT $€$ it's -- $€$ AS x", 10, 1);
+    assert_eq!(sql, "SELECT $€$ it's -- $€$ AS x LIMIT 11 OFFSET 0");
+    // A non-ASCII keyword neighbour is not the keyword.
+    let sql = build_paginated_query("SELECT 1 éLIMIT 5", 10, 1);
+    assert_eq!(sql, "SELECT 1 éLIMIT 5 LIMIT 11 OFFSET 0");
+}
+
+#[test]
+fn multibyte_text_around_comments_and_clauses_is_sliced_on_character_boundaries() {
+    for (query, expected) in [
+        (
+            "SELECT é FROM t -- ü",
+            "SELECT é FROM t LIMIT 11 OFFSET 0 -- ü",
+        ),
+        (
+            "SELECT 'é' FROM t LIMIT 3 -- ü",
+            "SELECT 'é' FROM t LIMIT 3 OFFSET 0 -- ü",
+        ),
+        (
+            "SELECT '😀' FROM \"ñ\" /* ü */ OFFSET 2 -- 😀",
+            "SELECT '😀' FROM \"ñ\" /* ü */ LIMIT 11 OFFSET 2 -- 😀",
+        ),
+    ] {
+        assert_eq!(build_paginated_query(query, 10, 1), expected, "{query}");
+    }
+}
+
+#[test]
+fn a_lone_minus_or_slash_is_an_operator_not_a_comment() {
+    for (query, expected) in [
+        (
+            "SELECT a - 1 FROM t",
+            "SELECT a - 1 FROM t LIMIT 11 OFFSET 0",
+        ),
+        ("SELECT 6 / 2", "SELECT 6 / 2 LIMIT 11 OFFSET 0"),
+        (
+            "SELECT x/2, -y FROM t",
+            "SELECT x/2, -y FROM t LIMIT 11 OFFSET 0",
+        ),
+        (
+            "SELECT 1 - -- c\n 2",
+            "SELECT 1 - -- c\n 2 LIMIT 11 OFFSET 0",
+        ),
+    ] {
+        assert_eq!(build_paginated_query(query, 10, 1), expected, "{query}");
+    }
+}
+
+#[test]
+fn a_comment_that_starts_right_after_the_code_is_kept() {
+    assert_eq!(
+        build_paginated_query("SELECT 1--c", 10, 1),
+        "SELECT 1 LIMIT 11 OFFSET 0 --c"
+    );
+    assert_eq!(
+        build_paginated_query("SELECT 1/*c*/", 10, 1),
+        "SELECT 1 LIMIT 11 OFFSET 0 /*c*/"
+    );
+    assert_eq!(
+        build_paginated_query("SELECT 1;--c", 10, 1),
+        "SELECT 1 LIMIT 11 OFFSET 0 --c"
+    );
+}
+
+#[test]
+fn degenerate_queries_do_not_panic() {
+    for query in [
+        "x", "VALUES", "LIMIT", "OFFSET 5", "LIMIT 5", "+", "'", "\"", "$", "$$", "",
+    ] {
+        let _ = build_paginated_query(query, 10, 1);
+    }
+    // A single token is not a keyword + number pair.
+    assert_eq!(build_paginated_query("x", 10, 1), "x LIMIT 11 OFFSET 0");
+    // A query that is only a comment keeps it after the clause.
+    assert_eq!(
+        build_paginated_query("-- only", 10, 1),
+        " LIMIT 11 OFFSET 0 -- only"
+    );
+}
+
+#[test]
+fn a_user_offset_near_the_maximum_does_not_wrap() {
+    let sql = build_paginated_query("SELECT 1 OFFSET 18446744073709551615", 10, 3);
+    assert_eq!(sql, "SELECT 1 LIMIT 11 OFFSET 9223372036854775807");
+}
+
+#[test]
+fn a_dollar_sign_inside_a_name_does_not_open_a_dollar_quote() {
+    // `a$$` is a name in PostgreSQL, so the comment after it is real.
+    let sql = build_paginated_query("SELECT a$$ FROM t -- x", 10, 1);
+    assert_eq!(sql, "SELECT a$$ FROM t LIMIT 11 OFFSET 0 -- x");
+    // `$name` is not a dollar-quote tag unless it is closed by `$`.
+    let sql = build_paginated_query("SELECT $name FROM t -- x", 10, 1);
+    assert_eq!(sql, "SELECT $name FROM t LIMIT 11 OFFSET 0 -- x");
+}
+
+#[test]
+fn a_query_that_starts_with_a_quote_does_not_panic_the_string_prefix_check() {
+    let sql = build_paginated_query("'a' -- x", 10, 1);
+    assert_eq!(sql, "'a' LIMIT 11 OFFSET 0 -- x");
+}
+
+#[test]
+fn a_non_ascii_space_is_part_of_a_name_not_a_separator() {
+    // PostgreSQL's lexer skips only ASCII whitespace: `a<NBSP>` is one name, so
+    // the `LIMIT` after it is not the user's.
+    let sql = build_paginated_query("SELECT 1 AS a\u{a0}LIMIT 5", 10, 1);
+    assert_eq!(sql, "SELECT 1 AS a\u{a0}LIMIT 5 LIMIT 11 OFFSET 0");
+}
+
+#[test]
+fn a_lone_non_ascii_space_is_not_skipped_as_whitespace() {
+    // `<NBSP>LIMIT` is one name to PostgreSQL, so there is no user LIMIT here.
+    let sql = build_paginated_query("SELECT 1 \u{a0}LIMIT 5", 10, 1);
+    assert_eq!(sql, "SELECT 1 \u{a0}LIMIT 5 LIMIT 11 OFFSET 0");
+}
+
+#[test]
+fn a_run_of_dollar_signs_inside_a_name_never_opens_a_dollar_quote() {
+    // `a$$$` is one name; the comment after it is real.
+    let sql = build_paginated_query("SELECT a$$$ -- x", 10, 1);
+    assert_eq!(sql, "SELECT a$$$ LIMIT 11 OFFSET 0 -- x");
+}

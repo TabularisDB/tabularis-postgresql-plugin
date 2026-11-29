@@ -1,10 +1,16 @@
 //! Pagination math for LIMIT/OFFSET queries.
 //!
-//! `build_paginated_query` mirrors the builtin driver's behavior in
+//! `build_paginated_query` follows the builtin driver's approach in
 //! `src-tauri/src/drivers/common/query.rs`: strip any trailing user-supplied
 //! `LIMIT`/`OFFSET`, honor the user's LIMIT as a cap across pages, and append
 //! the plugin's own pagination clause. ORDER BY is left in place (not wrapped
 //! in a subquery) so table-qualified column references stay valid.
+//!
+//! It strips only a trailing `LIMIT <n>` and `OFFSET <n>` (an optional `+`
+//! sign is read). `LIMIT ALL`, `FETCH FIRST n ROWS ONLY`, `OFFSET n ROWS`,
+//! `OFFSET n LIMIT m` (offset first), a `LIMIT` followed by `FOR UPDATE`, and a
+//! `LIMIT` that is an expression or parameter are not understood: such a query
+//! gets a second clause appended and PostgreSQL rejects it, as before.
 //!
 //! The query is read by a small lexer that knows `--` and (nested) `/* */`
 //! comments, `'..'` and `E'..'` strings, `".."` identifiers and dollar-quoted
@@ -50,8 +56,16 @@ struct Tok {
     end: usize,
 }
 
+/// PostgreSQL's identifier characters: ASCII letters and digits, `_`, and every
+/// non-ASCII character (its lexer takes any byte of 0x80 or above as one).
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()
+}
+
+/// The whitespace PostgreSQL's lexer skips. A non-ASCII space is not one: it is
+/// part of an identifier there.
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
 }
 
 /// Splits `sql` into tokens with their byte spans. Anything unterminated (a
@@ -64,7 +78,7 @@ fn lex(sql: &str) -> Vec<Tok> {
     let mut i = 0;
     while i < chars.len() {
         let (start_offset, c) = chars[i];
-        if c.is_whitespace() {
+        if is_space(c) {
             i += 1;
             continue;
         }
@@ -186,31 +200,34 @@ fn parse(sql: &str) -> Parsed<'_> {
         end -= 1;
     }
     let text = |t: &Tok| &sql[t.start..t.end];
-    // `<keyword> <number>` as the last two tokens of `code[..upto]`.
-    let clause = |upto: usize, keyword: &str| -> Option<u64> {
-        if upto < 2 {
+    // `<keyword> [+] <number>` as the last tokens of `code[..upto]`: the value
+    // and how many tokens it spans. PostgreSQL accepts a sign (`LIMIT +5`).
+    let clause = |upto: usize, keyword: &str| -> Option<(u64, usize)> {
+        let number = code.get(upto.checked_sub(1)?)?;
+        if number.kind != Kind::Word {
             return None;
         }
-        let (word, number) = (code[upto - 2], code[upto - 1]);
-        if word.kind == Kind::Word
-            && number.kind == Kind::Word
-            && text(word).eq_ignore_ascii_case(keyword)
-        {
-            text(number).parse().ok()
+        let mut width = 2;
+        if upto >= 3 && code[upto - 2].kind == Kind::Other && text(code[upto - 2]) == "+" {
+            width = 3;
+        }
+        let word = code.get(upto.checked_sub(width)?)?;
+        if word.kind == Kind::Word && text(word).eq_ignore_ascii_case(keyword) {
+            Some((text(number).parse().ok()?, width))
         } else {
             None
         }
     };
 
     let mut cut = end;
-    let user_offset = clause(cut, "OFFSET");
-    if user_offset.is_some() {
-        cut -= 2;
-    }
-    let user_limit = clause(cut, "LIMIT");
-    if user_limit.is_some() {
-        cut -= 2;
-    }
+    let user_offset = clause(cut, "OFFSET").map(|(value, width)| {
+        cut -= width;
+        value
+    });
+    let user_limit = clause(cut, "LIMIT").map(|(value, width)| {
+        cut -= width;
+        value
+    });
 
     let code_end = end.checked_sub(1).map_or(0, |i| code[i].end);
     let base_end = if cut == end {
@@ -225,9 +242,12 @@ fn parse(sql: &str) -> Parsed<'_> {
         .collect::<Vec<_>>()
         .join("\n");
     let base = sql[..base_end].trim_end();
+    // Looked up at `base_end`, not `base.len()`: a line comment's token keeps
+    // its trailing blanks, so after the trim it would end past `base` and be
+    // missed, and the clause would land inside it.
     let ends_in_line_comment = toks
         .iter()
-        .rfind(|t| t.end <= base.len())
+        .rfind(|t| t.end <= base_end)
         .is_some_and(|t| t.kind == Kind::LineComment);
     Parsed {
         base,
