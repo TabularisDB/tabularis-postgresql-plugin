@@ -251,14 +251,18 @@ async fn query_with_nonbuiltin_enum_column_returns_rows() {
     POOLS.lock().unwrap().remove(&key);
 }
 
-/// End-to-end check that the `jiff` migration (RUSTSEC-2026-0543, issue #200)
-/// extracts DATE/TIME/TIMESTAMP/TIMESTAMPTZ columns byte-identically to the
-/// `chrono` path it replaced. Inserts known temporal values into a scratch
-/// table and reads them back through the full `execute_query` handler, then
-/// asserts the exact JSON strings the host contract expects:
+/// End-to-end check that the custom wire-decode temporal types
+/// (`PgDate`/`PgTime`/`PgTimestamp`/`PgTimestampTz`) extract DATE/TIME/
+/// TIMESTAMP/TIMESTAMPTZ columns byte-identically to the `chrono` path they
+/// replaced (RUSTSEC-2026-0543, issue #200 — chrono removed, jiff's i16
+/// year-range and `%Y` padding divergences fixed by decoding raw wire bytes
+/// directly with chrono-matching output). Inserts known temporal values into
+/// a scratch table and reads them back through the full `execute_query`
+/// handler, then asserts the exact JSON strings the host contract expects:
 /// `%Y-%m-%d`, `%H:%M:%S`, `%Y-%m-%d %H:%M:%S` (TIMESTAMPTZ formatted without
-/// a zone suffix). The unit-level wire-format proofs live in
-/// `extract_tests::date_decodes_*`; this guards the live round-trip.
+/// a zone suffix). The unit-level wire-format proofs live in `extract_tests`
+/// (the `date_decodes_*`/`timestamp_decodes_*`/`timestamptz_decodes_*`/
+/// `time_decodes_*` tests); this guards the live round-trip.
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
 async fn temporal_columns_round_trip_through_execute_query() {
@@ -4993,3 +4997,4 @@ mod podman {
         f.cleanup().await;
     }
 }
+

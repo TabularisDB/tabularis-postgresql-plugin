@@ -1774,14 +1774,18 @@ fn pgvector_array_decodes_each_element() {
     assert_eq!(array.0, serde_json::json!(["[1]", "[2]"]));
 }
 
-// Temporal wire-format decode tests. The DATE/TIMESTAMP/TIMESTAMPTZ arms of
-// `extract_simple_from_bytes` (the range-bound and array-element decode path)
-// were ported from `chrono` to `jiff` for RUSTSEC-2026-0543 (issue #200).
-// Postgres wire-encodes these as big-endian i32/i64 counts since 2000-01-01
-// UTC (days for DATE, microseconds for TIMESTAMP/TIMESTAMPTZ); jiff's
-// `FromSql` impls use the same epoch, so the same wire bytes must produce the
-// same formatted JSON string the chrono path did. Hand-built bytes, no live
-// DB — same approach as `money_decodes_the_same_8_byte_wire_format_as_int8`.
+// Temporal wire-format decode tests. The four temporal types (DATE/TIME/
+// TIMESTAMP/TIMESTAMPTZ) decode via custom `FromSql` impls (`PgDate`/
+// `PgTime`/`PgTimestamp`/`PgTimestampTz`) that read the raw Postgres wire
+// bytes directly and format to fixed strings. This replaced both `chrono`
+// (RUSTSEC-2026-0543, unmaintained) and the interim `jiff` port (whose i16
+// year bound dropped dates >9999 to null and whose `%Y` padded BC years with
+// the sign inside the width). Postgres wire-encodes these as big-endian
+// i32/i64 counts since 2000-01-01 UTC (days for DATE, microseconds for
+// TIMESTAMP/TIMESTAMPTZ; TIME is microseconds since midnight). Infinity
+// sentinels (`i32::MAX`/`i64::MAX`/MIN) decode to `null`, matching the old
+// chrono path. Hand-built bytes, no live DB — same approach as
+// `money_decodes_the_same_8_byte_wire_format_as_int8`.
 
 #[test]
 fn date_decodes_days_since_2000_01_01_to_iso_format() {
@@ -1811,9 +1815,184 @@ fn timestamptz_decodes_microseconds_since_2000_01_01_utc_to_space_separated_form
 
 #[test]
 fn date_before_the_postgres_epoch_decodes_via_negative_day_count() {
-    // Negative day count: -1 day from 2000-01-01 is 1999-12-31. Verifies jiff
-    // handles negative counts the same as chrono (no unsigned-underflow).
+    // Negative day count: -1 day from 2000-01-01 is 1999-12-31. Verifies the
+    // custom decode handles negative counts (no unsigned-underflow).
     let bytes = (-1_i32).to_be_bytes();
     let v = crate::extract::extract_simple_from_bytes(&Type::DATE, &bytes);
     assert_eq!(v, serde_json::json!("1999-12-31"));
+}
+
+// --- format_year_chrono: the chrono %Y padding rule (sign outside width) ---
+
+#[test]
+fn format_year_chrono_in_range_is_four_digits_no_sign() {
+    assert_eq!(crate::extract::format_year_chrono(2026), "2026");
+    assert_eq!(crate::extract::format_year_chrono(1000), "1000");
+    assert_eq!(crate::extract::format_year_chrono(9999), "9999");
+}
+
+#[test]
+fn format_year_chrono_below_1000_is_zero_padded_to_four_no_sign() {
+    assert_eq!(crate::extract::format_year_chrono(999), "0999");
+    assert_eq!(crate::extract::format_year_chrono(50), "0050");
+    assert_eq!(crate::extract::format_year_chrono(0), "0000"); // 1 BC
+}
+
+#[test]
+fn format_year_chrono_negative_pads_to_four_digits_then_sign() {
+    // The BC-padding divergence: chrono → "-0049" (sign outside the 4-digit
+    // field); jiff's strftime produced "-049" (sign counted toward width).
+    // Astronomical year -49 = 50 BC (Postgres stores 50 BC at -748382 days,
+    // which both chrono and this algorithm decode to astronomical year -49).
+    assert_eq!(crate::extract::format_year_chrono(-49), "-0049");
+    assert_eq!(crate::extract::format_year_chrono(-5), "-0005");
+    assert_eq!(crate::extract::format_year_chrono(-4712), "-4712"); // 4713 BC
+}
+
+#[test]
+fn format_year_chrono_at_and_above_10000_forces_plus_sign() {
+    // The +sign divergence: chrono forces "+" for years >= 10000; jiff had
+    // no such path (and couldn't represent the year at all).
+    assert_eq!(crate::extract::format_year_chrono(10000), "+10000");
+    assert_eq!(crate::extract::format_year_chrono(100000), "+100000");
+    assert_eq!(crate::extract::format_year_chrono(5874897), "+5874897");
+}
+
+// --- days_since_2000_to_ymd: anchor values across the Postgres range ---
+
+#[test]
+fn days_since_2000_to_ymd_known_dates() {
+    assert_eq!(crate::extract::days_since_2000_to_ymd(0), (2000, 1, 1));
+    assert_eq!(crate::extract::days_since_2000_to_ymd(9829), (2026, 11, 29));
+    assert_eq!(crate::extract::days_since_2000_to_ymd(-1), (1999, 12, 31));
+    // 10000-01-01 = 2921940 days after 2000-01-01 (9999-12-31 is 2921939).
+    assert_eq!(
+        crate::extract::days_since_2000_to_ymd(2_921_940),
+        (10000, 1, 1)
+    );
+    // 50 BC = astronomical year -49; Postgres stores it at -748382 days.
+    assert_eq!(
+        crate::extract::days_since_2000_to_ymd(-748_382),
+        (-49, 1, 1)
+    );
+}
+
+#[test]
+fn days_since_2000_to_ymd_round_trips_across_the_full_range() {
+    // Round-trip property: ymd_to_days(days_to_ymd(d)) == d. Samples spanning
+    // the Postgres DATE range (4713 BC – ~5.88M AD), including leap-year
+    // boundaries, to de-risk the Neri-Schneider widening.
+    let samples: [i64; 16] = [
+        -2_451_545, // 4713 BC — Postgres DATE minimum
+        -748_382,   // 50 BC (astronomical year -49)
+        -1,
+        0,
+        365,
+        366,
+        1461,
+        10_957,    // 1970-01-01
+        9829,      // 2026-11-29
+        146_097,   // one 400-year cycle
+        2_921_939, // 9999-12-31
+        2_921_940, // 10000-01-01
+        1_461_000,
+        10_000_000,
+        i32::MAX as i64 - 1, // ~5.88M AD — Postgres DATE maximum (below sentinel)
+        1_000_000,
+    ];
+    for d in samples {
+        let (y, m, day) = crate::extract::days_since_2000_to_ymd(d);
+        let back = crate::extract::ymd_to_days_since_2000(y, m, day);
+        assert_eq!(back, d, "round-trip failed for days={d}: got {back}");
+    }
+}
+
+// --- Wire-format decode: the divergences the custom path fixes ---
+
+#[test]
+fn date_year_10000_decodes_with_plus_sign() {
+    // The year-range regression: jiff rejected year 10000 → null. The custom
+    // decode produces chrono's "+10000-01-01" (forced + sign for >=10000).
+    let bytes = 2_921_940_i32.to_be_bytes();
+    let v = crate::extract::extract_simple_from_bytes(&Type::DATE, &bytes);
+    assert_eq!(v, serde_json::json!("+10000-01-01"));
+}
+
+#[test]
+fn date_bc_year_50_pads_to_four_digits_then_sign() {
+    // The BC-padding divergence: jiff produced "-049-01-01"; chrono (and now
+    // the custom path) produces "-0049-01-01". 50 BC = astronomical year -49;
+    // Postgres stores 50 BC at -748382 days from 2000-01-01.
+    let bytes = (-748_382_i32).to_be_bytes();
+    let v = crate::extract::extract_simple_from_bytes(&Type::DATE, &bytes);
+    assert_eq!(v, serde_json::json!("-0049-01-01"));
+}
+
+#[test]
+fn timestamp_year_10000_decodes_with_plus_sign() {
+    // 10000-01-01 00:00:00 = 2921940 days * 86_400_000_000 micros/day.
+    let micros = 2_921_940_i64 * 86_400_000_000;
+    let bytes = micros.to_be_bytes();
+    let v = crate::extract::extract_simple_from_bytes(&Type::TIMESTAMP, &bytes);
+    assert_eq!(v, serde_json::json!("+10000-01-01 00:00:00"));
+}
+
+#[test]
+fn timestamptz_year_10000_decodes_with_plus_sign_no_zone_suffix() {
+    let micros = 2_921_940_i64 * 86_400_000_000;
+    let bytes = micros.to_be_bytes();
+    let v = crate::extract::extract_simple_from_bytes(&Type::TIMESTAMPTZ, &bytes);
+    assert_eq!(v, serde_json::json!("+10000-01-01 00:00:00"));
+}
+
+// --- Infinity sentinels decode to null (parity with the old chrono path) ---
+
+#[test]
+fn date_infinity_sentinel_decodes_to_null() {
+    let bytes = i32::MAX.to_be_bytes();
+    let v = crate::extract::extract_simple_from_bytes(&Type::DATE, &bytes);
+    assert_eq!(v, serde_json::Value::Null);
+}
+
+#[test]
+fn date_negative_infinity_sentinel_decodes_to_null() {
+    let bytes = i32::MIN.to_be_bytes();
+    let v = crate::extract::extract_simple_from_bytes(&Type::DATE, &bytes);
+    assert_eq!(v, serde_json::Value::Null);
+}
+
+#[test]
+fn timestamp_infinity_sentinel_decodes_to_null() {
+    let bytes = i64::MAX.to_be_bytes();
+    let v = crate::extract::extract_simple_from_bytes(&Type::TIMESTAMP, &bytes);
+    assert_eq!(v, serde_json::Value::Null);
+}
+
+#[test]
+fn timestamptz_infinity_sentinel_decodes_to_null() {
+    let bytes = i64::MAX.to_be_bytes();
+    let v = crate::extract::extract_simple_from_bytes(&Type::TIMESTAMPTZ, &bytes);
+    assert_eq!(v, serde_json::Value::Null);
+}
+
+// --- TIME wire-format decode (closes the "no CI-runnable TIME unit test" gap) ---
+
+#[test]
+fn time_decodes_microseconds_since_midnight() {
+    // 13:45:30 = 13*3600 + 45*60 + 30 seconds = 49530 s * 1_000_000 = 49_530_000_000 µs.
+    let bytes = 49_530_000_000_i64.to_be_bytes();
+    // TIME is not in extract_simple_from_bytes (it can't be a range bound);
+    // exercise the FromSql impl directly.
+    use tokio_postgres::types::FromSql;
+    let t = crate::extract::PgTime::from_sql(&Type::TIME, &bytes).unwrap();
+    assert_eq!(serde_json::Value::from(t), serde_json::json!("13:45:30"));
+}
+
+#[test]
+fn time_truncates_fractional_seconds() {
+    // 13:45:30.999999 → "13:45:30" (whole seconds, no rounding — matches chrono %S).
+    let bytes = 49_530_999_999_i64.to_be_bytes();
+    use tokio_postgres::types::FromSql;
+    let t = crate::extract::PgTime::from_sql(&Type::TIME, &bytes).unwrap();
+    assert_eq!(serde_json::Value::from(t), serde_json::json!("13:45:30"));
 }
