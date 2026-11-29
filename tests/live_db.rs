@@ -3520,3 +3520,262 @@ fn import_database_sql_lands_in_the_browsed_database_not_the_one_in_a_legacy_con
         "the import also created the table in the URI's database: {in_uri}"
     );
 }
+
+#[test]
+fn user_management_round_trip_through_plugin() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let db = params["database"]
+        .as_str()
+        .expect("database param must be a string")
+        .to_string();
+    let role = "live_um_role_1681";
+    let table = "live_um_table_1681";
+
+    plugin.call_ok(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP TABLE IF EXISTS public.\"{table}\"")}),
+    );
+    let _ = plugin.call(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": format!("DROP OWNED BY \"{role}\""),
+        }),
+    );
+    let _ = plugin.call(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP ROLE IF EXISTS \"{role}\"")}),
+    );
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": format!("CREATE TABLE public.\"{table}\" (id int)"),
+        }),
+    );
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let catalog = plugin.call_ok("get_db_privilege_catalog", json!({}));
+        assert_eq!(catalog["supports_host"], false);
+        assert!(catalog["global"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "CREATEDB"));
+        assert!(catalog["schema"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "USAGE"));
+        assert!(catalog["table"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "SELECT"));
+
+        plugin.call_ok(
+            "create_db_user",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "password": "initial_pw_1681!",
+                "login": true,
+            }),
+        );
+
+        let users = plugin.call_ok("get_db_users", json!({"params": params}));
+        let created = users
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["user"] == role)
+            .expect("created role must be listed by get_db_users");
+        assert_eq!(created["host"], "");
+        assert_eq!(created["locked"], false);
+        assert_eq!(created["can_login"], true);
+
+        plugin.call_ok(
+            "set_db_user_password",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "password": "rotated_pw_1681!",
+            }),
+        );
+
+        // Global role attributes
+        plugin.call_ok(
+            "apply_db_user_privileges",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "database": null,
+                "schema": null,
+                "table": null,
+                "privileges": ["CREATEDB"],
+                "grant": true,
+            }),
+        );
+
+        // Database-level grant
+        plugin.call_ok(
+            "apply_db_user_privileges",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "database": db,
+                "schema": null,
+                "table": null,
+                "privileges": ["CONNECT"],
+                "grant": true,
+            }),
+        );
+
+        // Schema-level grant
+        plugin.call_ok(
+            "apply_db_user_privileges",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "database": db,
+                "schema": "public",
+                "table": null,
+                "privileges": ["USAGE"],
+                "grant": true,
+            }),
+        );
+
+        // Table-level grant
+        plugin.call_ok(
+            "apply_db_user_privileges",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "database": db,
+                "schema": "public",
+                "table": table,
+                "privileges": ["SELECT", "INSERT"],
+                "grant": true,
+            }),
+        );
+
+        let privs = plugin.call_ok(
+            "get_db_user_privileges",
+            json!({"params": params, "user": role, "host": ""}),
+        );
+        let sets = privs.as_array().unwrap();
+        assert!(
+            sets.iter().any(|s| {
+                s["database"].is_null()
+                    && s["schema"].is_null()
+                    && s["table"].is_null()
+                    && s["privileges"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p == "CREATEDB")
+            }),
+            "expected global CREATEDB in {sets:?}"
+        );
+        assert!(
+            sets.iter().any(|s| {
+                s["database"] == db
+                    && s["schema"].is_null()
+                    && s["table"].is_null()
+                    && s["privileges"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p == "CONNECT")
+            }),
+            "expected database CONNECT in {sets:?}"
+        );
+        assert!(
+            sets.iter().any(|s| {
+                s["database"].is_null()
+                    && s["schema"] == "public"
+                    && s["table"].is_null()
+                    && s["privileges"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p == "USAGE")
+            }),
+            "expected schema USAGE in {sets:?}"
+        );
+        assert!(
+            sets.iter().any(|s| {
+                s["database"].is_null()
+                    && s["schema"] == "public"
+                    && s["table"] == table
+                    && s["privileges"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p == "SELECT")
+            }),
+            "expected table SELECT in {sets:?}"
+        );
+
+        let raw_grants = plugin.call_ok(
+            "get_db_user_grants",
+            json!({"params": params, "user": role, "host": ""}),
+        );
+        assert!(!raw_grants.as_array().unwrap().is_empty());
+
+        // Revoke table, schema, database grants before DROP ROLE
+        for (schema, tbl, priv_list) in [
+            (Some("public"), Some(table), vec!["SELECT", "INSERT"]),
+            (Some("public"), None, vec!["USAGE"]),
+            (None, None, vec!["CONNECT"]),
+        ] {
+            plugin.call_ok(
+                "apply_db_user_privileges",
+                json!({
+                    "params": params,
+                    "user": role,
+                    "host": "",
+                    "database": db,
+                    "schema": schema,
+                    "table": tbl,
+                    "privileges": priv_list,
+                    "grant": false,
+                }),
+            );
+        }
+
+        plugin.call_ok(
+            "drop_db_user",
+            json!({"params": params, "user": role, "host": ""}),
+        );
+
+        let users_after = plugin.call_ok("get_db_users", json!({"params": params}));
+        assert!(
+            !users_after
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u["user"] == role),
+            "dropped role must disappear from get_db_users"
+        );
+    }));
+
+    let _ = plugin.call(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP TABLE IF EXISTS public.\"{table}\"")}),
+    );
+    let _ = plugin.call(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP ROLE IF EXISTS \"{role}\"")}),
+    );
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}

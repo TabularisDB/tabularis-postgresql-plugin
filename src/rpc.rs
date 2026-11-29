@@ -171,6 +171,16 @@ pub async fn handle_line(line: &str) -> Option<Value> {
         "save_blob_to_file" => handlers::blob::save_blob_to_file(id, &params).await,
         "fetch_blob_as_data_url" => handlers::blob::fetch_blob_as_data_url(id, &params).await,
 
+        // User management
+        "get_db_privilege_catalog" => handlers::users::get_db_privilege_catalog(id, &params).await,
+        "get_db_users" => handlers::users::get_db_users(id, &params).await,
+        "get_db_user_grants" => handlers::users::get_db_user_grants(id, &params).await,
+        "get_db_user_privileges" => handlers::users::get_db_user_privileges(id, &params).await,
+        "create_db_user" => handlers::users::create_db_user(id, &params).await,
+        "drop_db_user" => handlers::users::drop_db_user(id, &params).await,
+        "set_db_user_password" => handlers::users::set_db_user_password(id, &params).await,
+        "apply_db_user_privileges" => handlers::users::apply_db_user_privileges(id, &params).await,
+
         other => not_implemented(id, other),
     };
 
