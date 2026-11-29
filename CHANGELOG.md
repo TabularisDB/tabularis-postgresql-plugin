@@ -70,7 +70,18 @@
 
 ### Fixed
 
-- A query that ends in a comment is now paginated correctly (#204). The paging
+- `DATE`, `TIMESTAMP` and `TIMESTAMPTZ` values beyond year 9999 no longer decode
+  to `null` (#200). The interim `jiff` port (RUSTSEC-2026-0543) bounded years to
+  ±9999, so valid PostgreSQL dates up to ~5.88M AD (DATE) / ~294276 AD
+  (TIMESTAMP) silently became `null` where the old `chrono` path produced a
+  formatted string, and BC dates with 1-3 digit years padded as `-050` where
+  chrono padded to `-0050`. The four temporal types now decode via custom
+  `FromSql` impls that read the raw wire bytes and format with chrono-matching
+  output over the full PostgreSQL range: `%Y` puts the sign outside the 4-digit
+  field (`-0050`, `+10000`), Howard Hinnant's `civil_from_days` algorithm
+  covers 4713 BC to ~5.88M AD, and infinity sentinels (`i32::MAX`/`i64::MAX`/
+  `MIN`) decode to `null` as the old `chrono` path did. The `jiff` dependency
+  is removed entirely (no calendar-library dependency remains).
   clause was appended to the end of the text, so after a trailing `-- note` it
   sat inside the comment, PostgreSQL ignored it, and every page returned the
   first rows with `has_more` still true: an export of such a query repeated
