@@ -1773,3 +1773,47 @@ fn pgvector_array_decodes_each_element() {
     let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
     assert_eq!(array.0, serde_json::json!(["[1]", "[2]"]));
 }
+
+// Temporal wire-format decode tests. The DATE/TIMESTAMP/TIMESTAMPTZ arms of
+// `extract_simple_from_bytes` (the range-bound and array-element decode path)
+// were ported from `chrono` to `jiff` for RUSTSEC-2026-0543 (issue #200).
+// Postgres wire-encodes these as big-endian i32/i64 counts since 2000-01-01
+// UTC (days for DATE, microseconds for TIMESTAMP/TIMESTAMPTZ); jiff's
+// `FromSql` impls use the same epoch, so the same wire bytes must produce the
+// same formatted JSON string the chrono path did. Hand-built bytes, no live
+// DB — same approach as `money_decodes_the_same_8_byte_wire_format_as_int8`.
+
+#[test]
+fn date_decodes_days_since_2000_01_01_to_iso_format() {
+    // 2026-11-29 is 9829 days after 2000-01-01.
+    let bytes = 9_829_i32.to_be_bytes();
+    let v = crate::extract::extract_simple_from_bytes(&Type::DATE, &bytes);
+    assert_eq!(v, serde_json::json!("2026-11-29"));
+}
+
+#[test]
+fn timestamp_decodes_microseconds_since_2000_01_01_to_space_separated_format() {
+    // 2026-11-29 13:45:30 is 849275130000000 microseconds after 2000-01-01.
+    let bytes = 849_275_130_000_000_i64.to_be_bytes();
+    let v = crate::extract::extract_simple_from_bytes(&Type::TIMESTAMP, &bytes);
+    assert_eq!(v, serde_json::json!("2026-11-29 13:45:30"));
+}
+
+#[test]
+fn timestamptz_decodes_microseconds_since_2000_01_01_utc_to_space_separated_format() {
+    // TIMESTAMPTZ shares TIMESTAMP's wire format (microseconds since
+    // 2000-01-01 UTC); the output is the UTC instant formatted without a
+    // zone suffix, matching the chrono path.
+    let bytes = 849_275_130_000_000_i64.to_be_bytes();
+    let v = crate::extract::extract_simple_from_bytes(&Type::TIMESTAMPTZ, &bytes);
+    assert_eq!(v, serde_json::json!("2026-11-29 13:45:30"));
+}
+
+#[test]
+fn date_before_the_postgres_epoch_decodes_via_negative_day_count() {
+    // Negative day count: -1 day from 2000-01-01 is 1999-12-31. Verifies jiff
+    // handles negative counts the same as chrono (no unsigned-underflow).
+    let bytes = (-1_i32).to_be_bytes();
+    let v = crate::extract::extract_simple_from_bytes(&Type::DATE, &bytes);
+    assert_eq!(v, serde_json::json!("1999-12-31"));
+}

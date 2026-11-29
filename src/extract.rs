@@ -1,12 +1,15 @@
 //! Value extraction from tokio-postgres rows to serde_json::Value.
 //!
-//! Replicates the exact type mapping of the built-in driver's
-//! `src-tauri/src/drivers/postgres/extract/` system. Every PG type must
-//! produce byte-identical JSON to the builtin — the parity tests enforce this.
+//! This plugin now owns the PG type → JSON mapping outright: the built-in
+//! driver it once mirrored (`src-tauri/src/drivers/postgres/extract/`) has
+//! been removed from the host, so this file is the source of truth for the
+//! output contract the host and persisted fixtures expect. Each temporal
+//! type formats to a fixed string (`%Y-%m-%d`, `%H:%M:%S`,
+//! `%Y-%m-%d %H:%M:%S`); see the wire-format tests in `extract_tests`.
 
 use std::collections::HashMap;
 
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use jiff::civil::{Date, DateTime, Time};
 use rust_decimal::Decimal;
 use serde_json::Value as JsonValue;
 use tokio_postgres::types::{FromSql, Kind, Type};
@@ -81,22 +84,20 @@ fn extract_simple_kind(col_type: &Type, row: &Row, index: usize) -> JsonValue {
         ref t if *t == Type::UUID => {
             try_extract::<Uuid>(row, index, |v| JsonValue::String(v.to_string()))
         }
-        ref t if *t == Type::DATE => try_extract::<NaiveDate>(row, index, |v| {
-            JsonValue::String(v.format("%Y-%m-%d").to_string())
+        ref t if *t == Type::DATE => try_extract::<Date>(row, index, |v| {
+            JsonValue::String(v.strftime("%Y-%m-%d").to_string())
         }),
-        ref t if *t == Type::TIME => try_extract::<NaiveTime>(row, index, |v| {
-            JsonValue::String(v.format("%H:%M:%S").to_string())
+        ref t if *t == Type::TIME => try_extract::<Time>(row, index, |v| {
+            JsonValue::String(v.strftime("%H:%M:%S").to_string())
         }),
         ref t if *t == Type::TIMETZ => try_extract::<TimeTz>(row, index, JsonValue::from),
         ref t if *t == Type::INTERVAL => try_extract::<Interval>(row, index, JsonValue::from),
-        ref t if *t == Type::TIMESTAMP => try_extract::<NaiveDateTime>(row, index, |v| {
-            JsonValue::String(v.format("%Y-%m-%d %H:%M:%S").to_string())
+        ref t if *t == Type::TIMESTAMP => try_extract::<DateTime>(row, index, |v| {
+            JsonValue::String(v.strftime("%Y-%m-%d %H:%M:%S").to_string())
         }),
-        ref t if *t == Type::TIMESTAMPTZ => {
-            try_extract::<chrono::DateTime<chrono::Utc>>(row, index, |v| {
-                JsonValue::String(v.format("%Y-%m-%d %H:%M:%S").to_string())
-            })
-        }
+        ref t if *t == Type::TIMESTAMPTZ => try_extract::<jiff::Timestamp>(row, index, |v| {
+            JsonValue::String(v.strftime("%Y-%m-%d %H:%M:%S").to_string())
+        }),
         ref t if *t == Type::JSON || *t == Type::JSONB => {
             try_extract::<serde_json::Value>(row, index, |v| v)
         }
@@ -668,7 +669,7 @@ fn extract_composite_field_value(field_type: &Type, buf: &mut &[u8]) -> Option<J
 /// Format a raw byte buffer as JSON for the subset of simple PG types that
 /// can appear as range bounds in this plugin's test corpus (integers,
 /// numeric, date/timestamp). Falls back to Null for anything else.
-fn extract_simple_from_bytes(ty: &Type, buf: &[u8]) -> JsonValue {
+pub(crate) fn extract_simple_from_bytes(ty: &Type, buf: &[u8]) -> JsonValue {
     match *ty {
         Type::INT4 => i32::from_sql(ty, buf)
             .map(JsonValue::from)
@@ -679,14 +680,14 @@ fn extract_simple_from_bytes(ty: &Type, buf: &[u8]) -> JsonValue {
         Type::NUMERIC => Decimal::from_sql(ty, buf)
             .map(|v| JsonValue::String(v.to_string()))
             .unwrap_or(JsonValue::Null),
-        Type::DATE => NaiveDate::from_sql(ty, buf)
-            .map(|v| JsonValue::String(v.format("%Y-%m-%d").to_string()))
+        Type::DATE => Date::from_sql(ty, buf)
+            .map(|v| JsonValue::String(v.strftime("%Y-%m-%d").to_string()))
             .unwrap_or(JsonValue::Null),
-        Type::TIMESTAMP => NaiveDateTime::from_sql(ty, buf)
-            .map(|v| JsonValue::String(v.format("%Y-%m-%d %H:%M:%S").to_string()))
+        Type::TIMESTAMP => DateTime::from_sql(ty, buf)
+            .map(|v| JsonValue::String(v.strftime("%Y-%m-%d %H:%M:%S").to_string()))
             .unwrap_or(JsonValue::Null),
-        Type::TIMESTAMPTZ => chrono::DateTime::<chrono::Utc>::from_sql(ty, buf)
-            .map(|v| JsonValue::String(v.format("%Y-%m-%d %H:%M:%S").to_string()))
+        Type::TIMESTAMPTZ => jiff::Timestamp::from_sql(ty, buf)
+            .map(|v| JsonValue::String(v.strftime("%Y-%m-%d %H:%M:%S").to_string()))
             .unwrap_or(JsonValue::Null),
         _ => JsonValue::Null,
     }

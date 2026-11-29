@@ -251,6 +251,96 @@ async fn query_with_nonbuiltin_enum_column_returns_rows() {
     POOLS.lock().unwrap().remove(&key);
 }
 
+/// End-to-end check that the `jiff` migration (RUSTSEC-2026-0543, issue #200)
+/// extracts DATE/TIME/TIMESTAMP/TIMESTAMPTZ columns byte-identically to the
+/// `chrono` path it replaced. Inserts known temporal values into a scratch
+/// table and reads them back through the full `execute_query` handler, then
+/// asserts the exact JSON strings the host contract expects:
+/// `%Y-%m-%d`, `%H:%M:%S`, `%Y-%m-%d %H:%M:%S` (TIMESTAMPTZ formatted without
+/// a zone suffix). The unit-level wire-format proofs live in
+/// `extract_tests::date_decodes_*`; this guards the live round-trip.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn temporal_columns_round_trip_through_execute_query() {
+    use crate::client;
+    use crate::handlers::query::execute_query;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+
+    let params = live_params(&correct_password())
+        .expect("PG_PLUGIN_TEST_HOST not set — set PG_PLUGIN_TEST_HOST=127.0.0.1 (and optionally PG_PLUGIN_TEST_PORT/USER/DB) to run live tests");
+
+    let table_name = format!("plugin_test_200_temporal_{}", uuid::Uuid::new_v4().simple());
+
+    for stmt in [
+        format!("DROP TABLE IF EXISTS {table_name}"),
+        format!(
+            "CREATE TABLE {table_name} (\
+                d date, t time, ts timestamp, tstz timestamptz\
+            )"
+        ),
+        format!(
+            "INSERT INTO {table_name} (d, t, ts, tstz) VALUES \
+             ('2026-11-29', '13:45:30', '2026-11-29 13:45:30', '2026-11-29 13:45:30+00')"
+        ),
+    ] {
+        client::execute_typed(&params, &stmt, &[])
+            .await
+            .unwrap_or_else(|e| panic!("setup statement failed ({stmt}): {e}"));
+    }
+
+    let request_params = json!({
+        "driver": "postgresql",
+        "host": params.host,
+        "port": params.port,
+        "database": params.database,
+        "username": params.username,
+        "password": params.password,
+        "query": format!("SELECT d, t, ts, tstz FROM {table_name}"),
+        "limit": 100,
+        "page": 1,
+    });
+
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        execute_query(json!(1), &request_params),
+    )
+    .await
+    .expect("execute_query on a temporal-typed table hung past 30s");
+
+    assert!(
+        response.get("error").is_none(),
+        "execute_query should succeed for a temporal-typed table; got: {response}"
+    );
+    let rows = response
+        .get("result")
+        .and_then(|r| r.get("rows"))
+        .and_then(|r| r.as_array())
+        .expect("`result.rows` is an array");
+    assert_eq!(rows.len(), 1, "one inserted row; got: {rows:?}");
+    // `execute_query` returns rows as positional arrays in column order
+    // (d, t, ts, tstz) — see `query_with_nonbuiltin_enum_column_returns_rows`.
+    let row = rows[0].as_array().expect("row is a positional array");
+    assert_eq!(row[0], json!("2026-11-29"), "DATE column: {row:?}");
+    assert_eq!(row[1], json!("13:45:30"), "TIME column: {row:?}");
+    assert_eq!(
+        row[2],
+        json!("2026-11-29 13:45:30"),
+        "TIMESTAMP column: {row:?}"
+    );
+    assert_eq!(
+        row[3],
+        json!("2026-11-29 13:45:30"),
+        "TIMESTAMPTZ column (UTC, no zone suffix): {row:?}"
+    );
+
+    let _ =
+        client::execute_typed(&params, &format!("DROP TABLE IF EXISTS {table_name}"), &[]).await;
+    let key = connection_key(&params);
+    POOLS.lock().unwrap().remove(&key);
+}
+
 /// Exercises the transaction-pooler pinned path (`exec_query_pooled_txn`)
 /// against a *direct* Postgres. Setting `pooler_mode: "transaction"` routes
 /// result-set queries through `BEGIN; DEALLOCATE ALL; prepare; query_typed;
