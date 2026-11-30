@@ -80,6 +80,7 @@
     "column_comments": true,
     "create_foreign_keys": true,
     "manage_tables": true,
+    "table_copy": true,
     "supports_ssl": true,
     "unix_socket": true,
     "explain": true,

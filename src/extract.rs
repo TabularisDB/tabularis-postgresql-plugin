@@ -190,6 +190,46 @@ fn extract_simple_kind(col_type: &Type, row: &Row, index: usize) -> JsonValue {
     }
 }
 
+/// Lossless extraction for the table-copy read path (`read_rows`). Parallel to
+/// [`extract_value`], but the four display-lossy scalar types (TIME,
+/// TIMESTAMP, TIMESTAMPTZ, BYTEA) use full-precision decoders: TIME/TIMESTAMP
+/// keep fractional seconds, TIMESTAMPTZ keeps the `+00:00` offset, and BYTEA
+/// is base64-encoded in full (not the 10 KB preview). All other scalar types
+/// delegate to [`extract_simple_kind`] (already lossless: NUMERIC, INT, FLOAT,
+/// JSON, UUID, BOOL, TEXT, enum, DATE, TIMETZ, INTERVAL, etc.). Arrays, ranges,
+/// composites, and multiranges delegate to [`extract_value`] — temporal values
+/// nested in those stay lossy in this PR (documented limitation; the copy
+/// acceptance criteria are all scalar columns).
+pub fn extract_value_lossless(row: &Row, index: usize) -> JsonValue {
+    let col_type = row.columns()[index].type_().clone();
+
+    match col_type.kind() {
+        Kind::Simple => extract_simple_kind_lossless(&col_type, row, index),
+        // Non-simple kinds delegate to the display path (lossy for temporal
+        // arrays/ranges/composites — out of scope for PR 1, scalar-only copy).
+        _ => extract_value(row, index),
+    }
+}
+
+/// The lossless `Kind::Simple` bucket: overrides the four display-lossy arms
+/// and delegates the rest to [`extract_simple_kind`].
+fn extract_simple_kind_lossless(col_type: &Type, row: &Row, index: usize) -> JsonValue {
+    match *col_type {
+        ref t if *t == Type::TIME => try_extract::<PgTimeFull>(row, index, JsonValue::from),
+        ref t if *t == Type::TIMESTAMP => {
+            try_extract::<PgTimestampFull>(row, index, JsonValue::from)
+        }
+        ref t if *t == Type::TIMESTAMPTZ => {
+            try_extract::<PgTimestampTzFull>(row, index, JsonValue::from)
+        }
+        ref t if *t == Type::BYTEA => try_extract::<Vec<u8>>(row, index, |v| {
+            JsonValue::String(crate::utils::blob::encode_blob_full(&v))
+        }),
+        // All other scalar types are already lossless — reuse the display path.
+        _ => extract_simple_kind(col_type, row, index),
+    }
+}
+
 /// `Kind::Array(_)` bucket: the eight hardcoded fast-paths (checked against
 /// the outer array `Type::` constant), falling back to the generic per-element
 /// decoder for any other array element type (e.g. `enum[]`, `hstore[]`).
@@ -1311,6 +1351,188 @@ impl<'a> FromSql<'a> for PgTimestampTz {
 impl From<PgTimestampTz> for JsonValue {
     fn from(v: PgTimestampTz) -> Self {
         JsonValue::from(v.inner)
+    }
+}
+
+/// Lossless variant of [`PgTime`] that retains the sub-second micros, for the
+/// table-copy read path (`extract_value_lossless`). The display path's `PgTime`
+/// truncates to whole seconds (`HH:MM:SS`); this emits `HH:MM:SS.ffffff` when
+/// microseconds are nonzero, exactly matching `TimeTz`'s fractional emission.
+pub(crate) struct PgTimeFull {
+    hrs: u8,
+    mins: u8,
+    secs: u8,
+    microseconds: u32,
+}
+
+impl<'a> FromSql<'a> for PgTimeFull {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        if raw.len() < 8 {
+            return Err(format!("expected 8 bytes for TIME, got {}", raw.len()).into());
+        }
+        let micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
+        if !(0..86_400_000_000).contains(&micros) {
+            return Err(format!("time microseconds out of range: {micros}").into());
+        }
+        let hrs = (micros / 3_600_000_000) as u8;
+        let rem = micros % 3_600_000_000;
+        let mins = (rem / 60_000_000) as u8;
+        let rem = rem % 60_000_000;
+        let secs = (rem / 1_000_000) as u8;
+        let microseconds = (rem % 1_000_000) as u32;
+        Ok(Self {
+            hrs,
+            mins,
+            secs,
+            microseconds,
+        })
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::TIME
+    }
+}
+
+impl From<PgTimeFull> for JsonValue {
+    fn from(v: PgTimeFull) -> Self {
+        let mut s = format!("{:02}:{:02}:{:02}", v.hrs, v.mins, v.secs);
+        if v.microseconds > 0 {
+            s.push('.');
+            s.push_str(v.microseconds.to_string().trim_end_matches('0'));
+        }
+        JsonValue::String(s)
+    }
+}
+
+/// Lossless variant of [`PgTimestamp`] that retains sub-second micros, for the
+/// table-copy read path. Emits `YYYY-MM-DD HH:MM:SS.ffffff` when micros are
+/// nonzero (matching `TimeTz`/`Interval`'s fractional emission).
+pub(crate) struct PgTimestampFull {
+    year: i64,
+    month: u8,
+    day: u8,
+    hrs: u8,
+    mins: u8,
+    secs: u8,
+    microseconds: u32,
+}
+
+impl<'a> FromSql<'a> for PgTimestampFull {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        if raw.len() < 8 {
+            return Err(format!("expected 8 bytes for TIMESTAMP, got {}", raw.len()).into());
+        }
+        let micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
+        if micros == i64::MAX || micros == i64::MIN {
+            return Err("infinity/-infinity sentinel not representable".into());
+        }
+        let days = micros.div_euclid(86_400_000_000);
+        let rem = micros.rem_euclid(86_400_000_000);
+        let (year, month, day) = days_since_2000_to_ymd(days);
+        let hrs = (rem / 3_600_000_000) as u8;
+        let rem = rem % 3_600_000_000;
+        let mins = (rem / 60_000_000) as u8;
+        let rem = rem % 60_000_000;
+        let secs = (rem / 1_000_000) as u8;
+        let microseconds = (rem % 1_000_000) as u32;
+        Ok(Self {
+            year,
+            month,
+            day,
+            hrs,
+            mins,
+            secs,
+            microseconds,
+        })
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::TIMESTAMP
+    }
+}
+
+impl From<PgTimestampFull> for JsonValue {
+    fn from(v: PgTimestampFull) -> Self {
+        let mut s = format!(
+            "{}-{:02}-{:02} {:02}:{:02}:{:02}",
+            format_year_chrono(v.year),
+            v.month,
+            v.day,
+            v.hrs,
+            v.mins,
+            v.secs
+        );
+        if v.microseconds > 0 {
+            s.push('.');
+            s.push_str(v.microseconds.to_string().trim_end_matches('0'));
+        }
+        JsonValue::String(s)
+    }
+}
+
+/// Lossless variant of [`PgTimestampTz`] that retains sub-second micros and
+/// appends the `+00:00` UTC offset, for the table-copy read path. The wire
+/// value is UTC micros; `+00:00` is PostgreSQL's native `timestamptz` text
+/// format for UTC and round-trips through `bind_pg_temporal_string`. The
+/// display path's `PgTimestampTz` drops both the fractional seconds and the
+/// offset.
+pub(crate) struct PgTimestampTzFull {
+    inner: PgTimestampFull,
+}
+
+impl<'a> FromSql<'a> for PgTimestampTzFull {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        if raw.len() < 8 {
+            return Err(format!("expected 8 bytes for TIMESTAMPTZ, got {}", raw.len()).into());
+        }
+        let micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
+        if micros == i64::MAX || micros == i64::MIN {
+            return Err("infinity/-infinity sentinel not representable".into());
+        }
+        let days = micros.div_euclid(86_400_000_000);
+        let rem = micros.rem_euclid(86_400_000_000);
+        let (year, month, day) = days_since_2000_to_ymd(days);
+        let hrs = (rem / 3_600_000_000) as u8;
+        let rem = rem % 3_600_000_000;
+        let mins = (rem / 60_000_000) as u8;
+        let rem = rem % 60_000_000;
+        let secs = (rem / 1_000_000) as u8;
+        let microseconds = (rem % 1_000_000) as u32;
+        Ok(Self {
+            inner: PgTimestampFull {
+                year,
+                month,
+                day,
+                hrs,
+                mins,
+                secs,
+                microseconds,
+            },
+        })
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::TIMESTAMPTZ
+    }
+}
+
+impl From<PgTimestampTzFull> for JsonValue {
+    fn from(v: PgTimestampTzFull) -> Self {
+        let mut s = v.inner.into();
+        // `PgTimestampFull::into` produced `JsonValue::String`; append `+00:00`.
+        if let JsonValue::String(ref mut text) = s {
+            text.push_str("+00:00");
+        }
+        s
     }
 }
 

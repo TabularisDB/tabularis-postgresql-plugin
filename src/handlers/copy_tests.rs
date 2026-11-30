@@ -1,0 +1,46 @@
+//! Unit tests for `handlers::copy`. The `read_rows` handler's DB path is
+//! covered by `client_live_tests::read_rows_*` (live PostgreSQL). These tests
+//! exercise the request-validation surface that does NOT need a connection:
+//! an empty/missing `query` returns a clear error before any DB call.
+
+use crate::handlers::copy::read_rows;
+use serde_json::{json, Value};
+
+#[tokio::test]
+async fn read_rows_rejects_a_missing_query() {
+    let params = json!({});
+    let resp = read_rows(json!(1), &params).await;
+    assert!(
+        resp.get("error").is_some(),
+        "missing query should error: {resp}"
+    );
+    let msg = resp["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("query") && msg.contains("required"),
+        "error should name 'query' as required: {resp}"
+    );
+}
+
+#[tokio::test]
+async fn read_rows_rejects_a_blank_query() {
+    let params = json!({ "query": "   ", "host": "x" });
+    let resp = read_rows(json!(1), &params).await;
+    assert!(
+        resp.get("error").is_some(),
+        "blank query should error: {resp}"
+    );
+}
+
+#[tokio::test]
+async fn read_rows_rejects_a_non_result_set_query_before_reaching_the_db() {
+    // A non-result-set statement (INSERT) is rejected by the `returns_result_set`
+    // guard. With bogus connection params the handler can't connect, so this
+    // surfaces either the guard's "must be a SELECT..." or a connection error —
+    // but never a silent success.
+    let params = json!({ "query": "INSERT INTO t VALUES (1)", "host": "127.0.0.1", "port": 1 });
+    let resp: Value = read_rows(json!(1), &params).await;
+    assert!(
+        resp.get("error").is_some(),
+        "non-result-set should not succeed: {resp}"
+    );
+}
