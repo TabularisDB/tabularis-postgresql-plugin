@@ -358,7 +358,9 @@ objects (the host builds them from a `read_rows` result set). It reuses the
 type-aware `bind_pg_value` cascade with column types discovered once per batch,
 in one transaction on a one-shot connection (`BEGIN` → chunked `INSERT`s →
 `COMMIT`, `ROLLBACK` on any error), so a batch that fails writes none of its
-rows. The `BLOB:...:base64` format from `read_rows` round-trips through
+rows. The column list is derived from the first row's keys; every row must have
+the same keys (a row missing a column is an error, not a silent NULL). The
+`BLOB:...:base64` format from `read_rows` round-trips through
 `bind_pg_value`'s `decode_blob_wire_format`, so a PG→PG copy preserves every
 value — `bytea`, full-precision timestamps, `numeric`, etc.
 

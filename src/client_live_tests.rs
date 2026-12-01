@@ -703,7 +703,7 @@ async fn read_rows_then_insert_records_copies_a_table_losslessly() {
         "insert_records: {insert_resp}"
     );
     assert_eq!(
-        insert_resp["result"]["affected_rows"],
+        insert_resp["result"],
         json!(2),
         "inserted 2 rows: {insert_resp}"
     );

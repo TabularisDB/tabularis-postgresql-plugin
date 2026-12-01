@@ -2029,10 +2029,36 @@ fn pg_time_full_omits_fraction_when_zero() {
 #[test]
 fn pg_time_full_trims_trailing_zeros_in_fraction() {
     use tokio_postgres::types::FromSql;
-    // 13:45:30.100000 → ".1" (trailing zeros trimmed, matching TimeTz).
+    // 13:45:30.100000 = 100,000 µs → ".1" (trailing zeros trimmed).
     let bytes = 49_530_100_000_i64.to_be_bytes();
     let t = crate::extract::PgTimeFull::from_sql(&Type::TIME, &bytes).unwrap();
     assert_eq!(serde_json::Value::from(t), serde_json::json!("13:45:30.1"));
+}
+
+#[test]
+fn pg_time_full_zero_pads_leading_zeros_in_fraction() {
+    use tokio_postgres::types::FromSql;
+    // 13:45:30.000100 = 100 µs → ".0001" (zero-padded to 6, then trimmed).
+    // Without the zero-pad, to_string() would give "100" → "1" → ".1",
+    // which PostgreSQL parses as 100,000 µs — a 1000× error.
+    let bytes = 49_530_000_100_i64.to_be_bytes();
+    let t = crate::extract::PgTimeFull::from_sql(&Type::TIME, &bytes).unwrap();
+    assert_eq!(
+        serde_json::Value::from(t),
+        serde_json::json!("13:45:30.0001")
+    );
+}
+
+#[test]
+fn pg_timestamp_full_zero_pads_leading_zeros_in_fraction() {
+    use tokio_postgres::types::FromSql;
+    // 2026-11-29 13:45:30.000100 = 849275130000100 µs since 2000-01-01.
+    let bytes = 849_275_130_000_100_i64.to_be_bytes();
+    let t = crate::extract::PgTimestampFull::from_sql(&Type::TIMESTAMP, &bytes).unwrap();
+    assert_eq!(
+        serde_json::Value::from(t),
+        serde_json::json!("2026-11-29 13:45:30.0001")
+    );
 }
 
 #[test]

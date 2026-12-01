@@ -124,6 +124,10 @@ async fn run_read_rows(
 /// query, return the connection to the pool. No snapshot — rows may shift if
 /// the table changes between pages. The host uses `session_id` when it needs
 /// a stable snapshot.
+///
+/// The read runs inside a `BEGIN READ ONLY`/`COMMIT` wrapper so the optional
+/// `schema` filter (`SET LOCAL search_path`) takes effect — `SET LOCAL`
+/// outside a transaction is a no-op.
 async fn run_one_shot(
     conn_params: &ConnectionParams,
     final_query: &str,
@@ -136,11 +140,24 @@ async fn run_one_shot(
     let pg_client = client::get_pool_client(conn_params).await?;
     cancel_guard.attach(&pg_client, conn_params.clone());
 
+    pg_client
+        .batch_execute("BEGIN READ ONLY")
+        .await
+        .map_err(|e| format!("read_rows: BEGIN failed: {}", client::format_pg_error(&e)))?;
+
     if let Some(schema) = &schema {
-        apply_search_path_local(&pg_client, schema).await?;
+        if let Err(e) = apply_search_path_local(&pg_client, schema).await {
+            let _ = pg_client.batch_execute("ROLLBACK").await;
+            return Err(e);
+        }
     }
 
     let result = fetch_lossless(&pg_client, final_query, page, page_size).await;
+    // End the read-only transaction: COMMIT on success, ROLLBACK on failure.
+    // Both end the transaction so the connection returns to the pool clean.
+    let _ = pg_client
+        .batch_execute(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
+        .await;
     drop(cancel_guard);
     result
 }
@@ -165,10 +182,10 @@ async fn run_snapshot(
 
     // First page: open a fresh connection and BEGIN the snapshot. Subsequent
     // pages: reuse the pinned connection (its transaction is already open).
-    let (pg_client, opened_txn) = match pinned {
+    let pg_client = match pinned {
         Some(client) => {
             cancel_guard.attach(&client, conn_params.clone());
-            (client, false)
+            client
         }
         None => {
             let client = client::get_pool_client(conn_params).await?;
@@ -181,7 +198,7 @@ async fn run_snapshot(
                     client::format_pg_error(&e)
                 )
             })?;
-            (client, true)
+            client
         }
     };
 
@@ -189,7 +206,7 @@ async fn run_snapshot(
         // `SET LOCAL` inside the transaction, scoped to the snapshot.
         if let Err(e) = apply_search_path_local(&pg_client, schema).await {
             // A failed SET LOCAL aborts the transaction if one is open.
-            cleanup_on_error(&pg_client, opened_txn).await;
+            cleanup_on_error(&pg_client, true).await;
             return Err(e);
         }
     }
@@ -203,20 +220,29 @@ async fn run_snapshot(
             Ok(result)
         }
         Err(e) => {
-            cleanup_on_error(&pg_client, opened_txn).await;
+            // A transaction is always open on this path: the first page
+            // opened BEGIN, and subsequent pages reuse a pinned connection
+            // whose transaction is still open from page 1.
+            cleanup_on_error(&pg_client, true).await;
             drop(cancel_guard);
             Err(e)
         }
     }
 }
 
-/// On any error after BEGIN: ROLLBACK so the connection returns to the pool
-/// clean (the caller owns the `PgClient` and drops it on the `Err` path, which
-/// returns the `deadpool::Object` to the pool). Do NOT re-pin — a failed
-/// statement leaves the transaction aborted, and re-pinning would strand the
-/// 25P02 cascade for the next page.
-async fn cleanup_on_error(pg_client: &PgClient, opened_txn: bool) {
-    if opened_txn {
+/// On any error when a transaction is open: ROLLBACK so the connection
+/// returns to the pool clean (the caller owns the `PgClient` and drops it on
+/// the `Err` path, which returns the `deadpool::Object` to the pool). Do NOT
+/// re-pin — a failed statement leaves the transaction aborted, and re-pinning
+/// would strand the 25P02 cascade for the next page.
+///
+/// `txn_is_open` is true both when this call opened the BEGIN (first page) and
+/// when the connection was reused with an already-open transaction from a
+/// prior page. `RecyclingMethod::Fast` resets nothing, so ROLLBACK is
+/// mandatory whenever a transaction is open — otherwise the next borrower
+/// inherits an aborted transaction.
+async fn cleanup_on_error(pg_client: &PgClient, txn_is_open: bool) {
+    if txn_is_open {
         // ROLLBACK is the one command the server still accepts in an aborted
         // transaction. Ignore failure — the `Object` drop discards a broken
         // connection anyway.
@@ -227,6 +253,12 @@ async fn cleanup_on_error(pg_client: &PgClient, opened_txn: bool) {
 /// Run the paginated query on `pg_client` and extract lossless rows + column
 /// type metadata. The `+1` row probe (page_size + 1, set by
 /// `build_paginated_query`) determines `has_more`.
+///
+/// Column metadata is harvested from the first row when rows exist; an empty
+/// result set reports `columns: []` (there is no prepared-statement handle to
+/// introspect with `query_typed`'s unnamed protocol). The host reads table
+/// schema separately via `get_columns` when it needs column metadata for an
+/// empty source.
 async fn fetch_lossless(
     pg_client: &PgClient,
     final_query: &str,
@@ -238,8 +270,8 @@ async fn fetch_lossless(
         .await
         .map_err(|e| format!("read_rows: query failed: {}", client::format_pg_error(&e)))?;
 
-    // Column metadata from the first row (or an empty array if no rows).
-    // `Row::columns()` borrows the row; collect name/type-name/oid up front.
+    // Column metadata from the first row (or an empty array if no rows — see
+    // the doc comment above for the empty-result limitation).
     let columns: Vec<Value> = if rows.is_empty() {
         Vec::new()
     } else {
@@ -286,18 +318,23 @@ const MAX_PLACEHOLDERS_PER_STMT: usize = 32_000;
 
 /// `insert_records` — batch typed insert for the table-copy write side.
 ///
-/// Request params: `table` (str), `schema` (str, default "public"), `columns`
-/// (array of str, optional — the target column tuple; defaults to the union of
-/// the first row's keys), `rows` (array of objects `{column: value, ...}`),
-/// plus connection params via `inner_params`.
+/// Request params: `table` (str), `schema` (str, default "public"), `rows`
+/// (array of objects `{column: value, ...}`), plus connection params via
+/// `inner_params`. The column list is derived from the first row's keys;
+/// every row must have the same keys (the host builds them from a `read_rows`
+/// result set). A row missing a key present in `rows[0]` is an error, not a
+/// silent NULL — a copy must not invent values the source didn't send.
 ///
-/// Response: `{ affected_rows: u64 }`. The whole batch runs in one transaction
-/// on a one-shot connection: `BEGIN` → one or more chunked `INSERT`s →
-/// `COMMIT`, `ROLLBACK` on any error, so a batch that fails writes none of its
-/// rows.
+/// Response: `u64` (affected rows), matching `insert_record`. The whole batch
+/// runs in one transaction on a one-shot connection: `BEGIN` → one or more
+/// chunked `INSERT`s → `COMMIT`, `ROLLBACK` on any error, so a batch that fails
+/// writes none of its rows.
 pub async fn insert_records(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
     let table = params.get("table").and_then(Value::as_str).unwrap_or("");
+    if table.is_empty() {
+        return crate::rpc::error_response(id, -32602, "insert_records: 'table' is required");
+    }
     let schema = params
         .get("schema")
         .and_then(Value::as_str)
@@ -309,7 +346,7 @@ pub async fn insert_records(id: Value, params: &Value) -> Value {
         .unwrap_or_default();
 
     match exec_insert_batch(&conn_params, table, &rows, schema).await {
-        Ok(affected) => crate::rpc::ok_response(id, json!({ "affected_rows": affected })),
+        Ok(affected) => crate::rpc::ok_response(id, Value::from(affected)),
         Err(e) => crate::rpc::error_response(id, -32603, &e),
     }
 }
@@ -320,18 +357,14 @@ async fn exec_insert_batch(
     rows: &[Value],
     schema: &str,
 ) -> Result<u64, String> {
-    if table.is_empty() {
-        return Err("insert_records: 'table' is required".into());
-    }
     if rows.is_empty() {
         return Ok(0);
     }
 
-    // Resolve the target column list. The host may send `columns` explicitly;
-    // otherwise use the first row's keys (the rows must be homogeneous — the
-    // host builds them from a `read_rows` result set).
-    let columns: Vec<String> = match params_columns_placeholder(rows) {
-        Some(cols) => cols,
+    // Derive the column list from the first row's keys. The rows must be
+    // homogeneous — the host builds them from a `read_rows` result set.
+    let columns: Vec<String> = match rows[0].as_object() {
+        Some(m) => m.keys().cloned().collect(),
         None => return Err("insert_records: 'rows[0]' must be a JSON object".into()),
     };
 
@@ -404,14 +437,6 @@ async fn exec_insert_batch(
     }
 }
 
-/// Build the column list from the host's `columns` param or the first row's
-/// keys. Returns `None` if `rows[0]` is not a JSON object.
-fn params_columns_placeholder(rows: &[Value]) -> Option<Vec<String>> {
-    // The host may send `columns` in the params, but `exec_insert_batch` does
-    // not receive `params` — derive the column list from the first row.
-    rows[0].as_object().map(|m| m.keys().cloned().collect())
-}
-
 /// Column-type discovery resolved once for the whole batch (the one-row
 /// `insert_record` path re-queries per insert; a batch amortizes this).
 struct ResolvedTypes {
@@ -437,9 +462,13 @@ async fn build_and_execute_chunks(
     }
     let rows_per_chunk = (MAX_PLACEHOLDERS_PER_STMT / n_cols).max(1);
     let mut affected: u64 = 0;
-    let mut placeholder_idx = 1usize;
 
     for chunk in rows.chunks(rows_per_chunk) {
+        // Reset the placeholder index per chunk: each chunk is a standalone
+        // INSERT statement whose `$N` placeholders must start at $1 and match
+        // the positional bind of `owned_params`. (PostgreSQL's Bind protocol
+        // maps params positionally to $1,$2,..., not by absolute $N number.)
+        let mut placeholder_idx = 1usize;
         let mut tuples: Vec<String> = Vec::with_capacity(chunk.len());
         let mut owned_params: Vec<TypedPgParam> = Vec::new();
 
@@ -449,7 +478,14 @@ async fn build_and_execute_chunks(
                 .ok_or_else(|| "insert_records: every row must be a JSON object".to_string())?;
             let mut fragments: Vec<String> = Vec::with_capacity(n_cols);
             for col in &types.columns {
-                let val = row_obj.get(col).cloned().unwrap_or(Value::Null);
+                // A row missing a column present in rows[0] is a schema
+                // mismatch — reject it rather than silently binding NULL,
+                // which could violate a NOT-NULL constraint or insert wrong
+                // data the source didn't send.
+                let val = row_obj
+                    .get(col)
+                    .ok_or_else(|| format!("insert_records: row is missing column '{col}'"))?
+                    .clone();
                 let column_type = types.column_types.get(col).map(String::as_str);
                 let hstore_oid = types.hstore_oids.get(col).copied().unwrap_or(None);
                 let options = BindOptions {

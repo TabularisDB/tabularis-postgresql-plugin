@@ -1401,7 +1401,10 @@ impl From<PgTimeFull> for JsonValue {
         let mut s = format!("{:02}:{:02}:{:02}", v.hrs, v.mins, v.secs);
         if v.microseconds > 0 {
             s.push('.');
-            s.push_str(v.microseconds.to_string().trim_end_matches('0'));
+            // Zero-pad to 6 digits first, then trim trailing zeros, so 100µs
+            // → "000100" → "0001" → ".0001" (correct), not "100" → "1" → ".1"
+            // (which PostgreSQL parses as 100,000µs — a 1000× error).
+            s.push_str(format!("{:06}", v.microseconds).trim_end_matches('0'));
         }
         JsonValue::String(s)
     }
@@ -1470,7 +1473,9 @@ impl From<PgTimestampFull> for JsonValue {
         );
         if v.microseconds > 0 {
             s.push('.');
-            s.push_str(v.microseconds.to_string().trim_end_matches('0'));
+            // Zero-pad to 6 digits first, then trim trailing zeros — see
+            // `PgTimeFull::from` for why.
+            s.push_str(format!("{:06}", v.microseconds).trim_end_matches('0'));
         }
         JsonValue::String(s)
     }
