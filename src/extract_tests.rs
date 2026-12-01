@@ -12,8 +12,8 @@
 use crate::extract::{
     ArrayValue, BitOrVarBit, Cid, Circle, CompositeValue, EnumLabel, GtsVector, JsonPath, Line,
     Lseg, MacAddr8, Money, MultirangeValue, Path, PgBox, PgBrinBloomSummary, PgDependencies,
-    PgHalfVector, PgLsn, PgMcvList, PgNdistinct, PgNodeTree, PgSparseVector, PgVector, Point,
-    Polygon, RefCursor, RegClass, RegProc, RegType, Tid, TsQuery, TsVector,
+    PgHalfVector, PgLsn, PgMcvList, PgNdistinct, PgNodeTree, PgNumeric, PgSparseVector, PgVector,
+    Point, Polygon, RefCursor, RegClass, RegProc, RegType, Tid, TsQuery, TsVector,
     TxidSnapshotOrPgSnapshot, Xid, Xid8, Xml,
 };
 use std::collections::HashMap;
@@ -85,6 +85,173 @@ fn money_at_the_lowest_int8_becomes_a_string_without_overflowing() {
         serde_json::Value::from(money),
         serde_json::json!(i64::MIN.to_string())
     );
+}
+
+/// Builds the NUMERIC wire format from its header fields + base-10000 digit
+/// groups. Layout: `u16 ndigits`, `i16 weight`, `u16 sign`, `u16 dscale`, then
+/// `ndigits` × `u16` digit groups (each 0–9999). Matches what
+/// `rust_decimal`'s `FromSql` and PostgreSQL's `numeric_out` read.
+fn numeric_wire_bytes(
+    ndigits: u16,
+    weight: i16,
+    sign: u16,
+    dscale: u16,
+    digits: &[u16],
+) -> Vec<u8> {
+    assert_eq!(digits.len(), ndigits as usize);
+    let mut out = Vec::with_capacity(8 + ndigits as usize * 2);
+    out.extend_from_slice(&ndigits.to_be_bytes());
+    out.extend_from_slice(&weight.to_be_bytes());
+    out.extend_from_slice(&sign.to_be_bytes());
+    out.extend_from_slice(&dscale.to_be_bytes());
+    for &dig in digits {
+        out.extend_from_slice(&dig.to_be_bytes());
+    }
+    out
+}
+
+#[test]
+fn pg_numeric_accepts_only_the_numeric_type() {
+    assert!(PgNumeric::accepts(&Type::NUMERIC));
+    assert!(!PgNumeric::accepts(&Type::MONEY));
+    assert!(!PgNumeric::accepts(&Type::INT8));
+}
+
+#[test]
+fn pg_numeric_decodes_a_simple_integer() {
+    // 3950.123456: ndigits=3, weight=0, sign=0, dscale=6, digits=[3950,1234,5600]
+    // (matches rust_decimal's worked example in driver.rs). Each digit is the
+    // base-10000 group as an integer (0–9999), e.g. 3950 not 0x3950.
+    let bytes = numeric_wire_bytes(3, 0, 0x0000, 6, &[3950, 1234, 5600]);
+    let n = PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap();
+    assert_eq!(n.0, "3950.123456");
+}
+
+#[test]
+fn pg_numeric_decodes_a_38_digit_integer_beyond_decimal_s_96_bit_ceiling() {
+    // 12345678901234567890123456789012345678 (38 integer digits, dscale 0).
+    // 38 = 9*4 + 2, so 10 base-10000 groups with a 2-digit leading group:
+    //   12 | 3456 | 7890 | 1234 | 5678 | 9012 | 3456 | 7890 | 1234 | 5678
+    // stored as the integer groups [12, 3456, 7890, 1234, 5678, 9012, 3456,
+    // 7890, 1234, 5678] (each a u16 0–9999), weight = 9. The leading group 12
+    // must decode to "12" (two leading zeros suppressed). `rust_decimal::Decimal`
+    // cannot hold this (28-29 significant digits); the old lossless path returned
+    // `Null` for it.
+    let bytes = numeric_wire_bytes(
+        10,
+        9,
+        0x0000,
+        0,
+        &[12, 3456, 7890, 1234, 5678, 9012, 3456, 7890, 1234, 5678],
+    );
+    let n = PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap();
+    assert_eq!(n.0, "12345678901234567890123456789012345678");
+}
+
+#[test]
+fn pg_numeric_decodes_a_30_digit_integer() {
+    // 123456789012345678901234567890 (30 digits, dscale 0). 30 = 7*4 + 2, so
+    // 8 groups with a 2-digit leading group: 12 | 3456 | 7890 | 1234 | 5678 |
+    // 9012 | 3456 | 7890, weight = 7.
+    let bytes = numeric_wire_bytes(
+        8,
+        7,
+        0x0000,
+        0,
+        &[12, 3456, 7890, 1234, 5678, 9012, 3456, 7890],
+    );
+    let n = PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap();
+    assert_eq!(n.0, "123456789012345678901234567890");
+}
+
+#[test]
+fn pg_numeric_decodes_a_negative_38_digit_integer() {
+    let bytes = numeric_wire_bytes(
+        10,
+        9,
+        0x4000,
+        0,
+        &[12, 3456, 7890, 1234, 5678, 9012, 3456, 7890, 1234, 5678],
+    );
+    let n = PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap();
+    assert_eq!(n.0, "-12345678901234567890123456789012345678");
+}
+
+#[test]
+fn pg_numeric_decodes_nan_as_the_string_nan() {
+    // NaN: sign = 0xC000. ndigits/dscale are ignored; ndigits=0 is canonical.
+    let bytes = numeric_wire_bytes(0, 0, 0xC000, 0, &[]);
+    let n = PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap();
+    assert_eq!(n.0, "NaN");
+}
+
+#[test]
+fn pg_numeric_decodes_positive_infinity() {
+    let bytes = numeric_wire_bytes(0, 0, 0xD000, 0, &[]);
+    let n = PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap();
+    assert_eq!(n.0, "Infinity");
+}
+
+#[test]
+fn pg_numeric_decodes_negative_infinity() {
+    let bytes = numeric_wire_bytes(0, 0, 0xF000, 0, &[]);
+    let n = PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap();
+    assert_eq!(n.0, "-Infinity");
+}
+
+#[test]
+fn pg_numeric_preserves_dscale_trailing_zeros() {
+    // 12345678901234567890.1234567890: integer part is 20 digits = 5 full
+    // base-10000 groups (1234 5678 9012 3456 7890, weight=4), then 10
+    // fractional digits = groups 1234, 5678 (8 digits) + 9000 (truncated to
+    // "90", 2 digits) = dscale 10. digits = [1234,5678,9012,3456,7890,
+    // 1234,5678,9000]; ndigits=8, weight=4, dscale=10. The old `Decimal` path
+    // trimmed trailing zeros and lost the scale; `PgNumeric` must keep all 10
+    // fraction digits.
+    let bytes = numeric_wire_bytes(
+        8,
+        4,
+        0x0000,
+        10,
+        &[1234, 5678, 9012, 3456, 7890, 1234, 5678, 9000],
+    );
+    let n = PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap();
+    assert_eq!(n.0, "12345678901234567890.1234567890");
+}
+
+#[test]
+fn pg_numeric_zero_with_dscale_emits_trailing_zeros() {
+    // 0 with dscale=2 → "0.00". ndigits=0, weight=0, dscale=2: the integer loop
+    // (weight>=0) reads digit 0 = 0 (past ndigits) → emits "0" (first group
+    // suppresses leading zeros, the fourth digit is still "0"), then ".00".
+    let bytes = numeric_wire_bytes(0, 0, 0x0000, 2, &[]);
+    let n = PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap();
+    assert_eq!(n.0, "0.00");
+}
+
+#[test]
+fn pg_numeric_small_fractional_value() {
+    // 0.1234567890: weight=-1, dscale=10, digits=[1234,5678,9000] (ndigits=3).
+    // weight<0 → integer "0", then 10 fractional digits: groups 1234 (4) +
+    // 5678 (4) + 9000 (truncated to 2 → "90"), giving "0.1234567890". The
+    // third group 9000 emits "9000" but dscale caps the output at 10 digits.
+    let bytes = numeric_wire_bytes(3, -1, 0x0000, 10, &[1234, 5678, 9000]);
+    let n = PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap();
+    assert_eq!(n.0, "0.1234567890");
+}
+
+#[test]
+fn pg_numeric_rejects_truncated_wire() {
+    // Header claims 3 digit groups but provides none — read_exact must error
+    // rather than silently decode a partial value. Build the bytes directly
+    // (the helper asserts ndigits == digits.len()).
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&3u16.to_be_bytes()); // ndigits = 3
+    bytes.extend_from_slice(&0i16.to_be_bytes()); // weight = 0
+    bytes.extend_from_slice(&0u16.to_be_bytes()); // sign = 0
+    bytes.extend_from_slice(&0u16.to_be_bytes()); // dscale = 0
+                                                  // no digit bytes follow
+    assert!(PgNumeric::from_sql(&Type::NUMERIC, &bytes).is_err());
 }
 
 fn hstore_type() -> Type {

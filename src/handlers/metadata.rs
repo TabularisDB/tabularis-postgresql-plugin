@@ -119,6 +119,8 @@ async fn fetch_table_columns(
                 WHEN c.data_type = 'USER-DEFINED' THEN c.udt_name::text
                 ELSE c.data_type::text
             END AS data_type,
+            format_type(a.atttypid, a.atttypmod)::text AS type_name,
+            a.atttypid::oid AS oid,
             c.is_nullable::text,
             c.column_default::text,
             c.is_identity::text,
@@ -263,6 +265,13 @@ fn build_table_ddl(schema: &str, table: &str, columns: &[Value]) -> Result<Strin
 fn row_to_table_column(r: &tokio_postgres::Row) -> Value {
     let name: String = r.try_get("column_name").unwrap_or_default();
     let raw_data_type: String = r.try_get("data_type").unwrap_or_default();
+    // The canonical PostgreSQL type name (e.g. `numeric`, `timestamptz`,
+    // `int8`) from `pg_catalog.format_type` — the same string `read_rows`
+    // reports via `Type::name()`, so the host has one type vocabulary for both
+    // the row data and the column metadata (#214 item 2). May be NULL only if
+    // the row came from a query that didn't select it.
+    let type_name: Option<String> = r.try_get("type_name").ok().flatten();
+    let oid: Option<u32> = r.try_get("oid").ok().flatten();
     let enum_values: Option<String> = r.try_get("enum_values").ok().flatten();
     let is_nullable_str: String = r.try_get("is_nullable").unwrap_or_default();
     let column_default: Option<String> = r.try_get("column_default").ok().flatten();
@@ -300,6 +309,22 @@ fn row_to_table_column(r: &tokio_postgres::Row) -> Value {
         "is_nullable": is_nullable,
         "is_auto_increment": is_auto_increment,
     });
+
+    // The canonical type name + OID (from `format_type`/`pg_attribute`), so the
+    // host can plan a copy from column types with the same vocabulary
+    // `read_rows` uses (#214 item 2). Added only when the query selected them
+    // (always present for `get_columns`/`get_table_ddl`; `get_view_columns` and
+    // `get_materialized_view_columns` add them too).
+    if let Some(tn) = type_name {
+        col.as_object_mut()
+            .unwrap()
+            .insert("type".to_string(), json!(tn));
+    }
+    if let Some(oid) = oid {
+        col.as_object_mut()
+            .unwrap()
+            .insert("oid".to_string(), json!(oid));
+    }
 
     if let Some(dv) = default_value {
         col.as_object_mut()
@@ -610,6 +635,8 @@ pub async fn get_view_columns(id: Value, params: &Value) -> Value {
                 WHEN c.data_type = 'USER-DEFINED' THEN c.udt_name::text
                 ELSE c.data_type::text
             END AS data_type,
+            format_type(a.atttypid, a.atttypmod)::text AS type_name,
+            a.atttypid::oid AS oid,
             c.is_nullable::text,
             c.column_default::text,
             c.is_identity::text,
@@ -637,6 +664,9 @@ pub async fn get_view_columns(id: Value, params: &Value) -> Value {
                     AND pk_att.attname = c.column_name
             ) AS is_pk
         FROM information_schema.columns c
+        JOIN pg_namespace n ON n.nspname = c.table_schema
+        JOIN pg_class pc ON pc.relnamespace = n.oid AND pc.relname = c.table_name
+        JOIN pg_attribute a ON a.attrelid = pc.oid AND a.attname = c.column_name
         WHERE c.table_schema = $1 AND c.table_name = $2
         ORDER BY c.ordinal_position
     "#;
@@ -766,6 +796,7 @@ pub async fn get_materialized_view_columns(id: Value, params: &Value) -> Value {
         SELECT
             a.attname AS column_name,
             format_type(a.atttypid, a.atttypmod) AS data_type,
+            a.atttypid::oid AS oid,
             a.attnotnull AS not_null
         FROM pg_attribute a
         JOIN pg_class c ON c.oid = a.attrelid
@@ -782,14 +813,28 @@ pub async fn get_materialized_view_columns(id: Value, params: &Value) -> Value {
                 .map(|r| {
                     let name: String = r.try_get("column_name").unwrap_or_default();
                     let data_type: String = r.try_get("data_type").unwrap_or_default();
+                    let oid: Option<u32> = r.try_get("oid").ok().flatten();
                     let not_null: bool = r.try_get("not_null").unwrap_or(false);
-                    json!({
+                    let mut col = json!({
                         "name": name,
                         "data_type": data_type,
                         "is_pk": false,
                         "is_nullable": !not_null,
                         "is_auto_increment": false,
-                    })
+                    });
+                    // `format_type` already produces the canonical name, so
+                    // `type` mirrors `data_type` here; add `oid` too so the
+                    // host has one vocabulary across tables/views/matviews
+                    // (#214 item 2).
+                    col.as_object_mut()
+                        .unwrap()
+                        .insert("type".to_string(), json!(data_type));
+                    if let Some(oid) = oid {
+                        col.as_object_mut()
+                            .unwrap()
+                            .insert("oid".to_string(), json!(oid));
+                    }
+                    col
                 })
                 .collect();
             ok_response(id, json!(columns))
@@ -1256,6 +1301,8 @@ async fn fetch_all_columns(
                 WHEN c.data_type = 'USER-DEFINED' THEN c.udt_name::text
                 ELSE c.data_type::text
             END AS data_type,
+            format_type(a.atttypid, a.atttypmod)::text AS type_name,
+            a.atttypid::oid AS oid,
             c.is_nullable::text,
             c.column_default::text,
             c.is_identity::text,

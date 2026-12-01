@@ -225,6 +225,16 @@ fn extract_simple_kind_lossless(col_type: &Type, row: &Row, index: usize) -> Jso
         ref t if *t == Type::BYTEA => try_extract::<Vec<u8>>(row, index, |v| {
             JsonValue::String(crate::utils::blob::encode_blob_full(&v))
         }),
+        // NUMERIC: the display path (`extract_simple_kind`) decodes through
+        // `rust_decimal::Decimal`, a 96-bit mantissa that cannot represent
+        // values beyond ~28-29 significant digits or `NaN` — they silently
+        // become `Null`. The lossless path must keep wide values and `NaN`,
+        // so it decodes the base-10000 wire bytes directly via `PgNumeric`
+        // (#214 item 1). The display path keeps `Decimal` (truncation is
+        // acceptable there).
+        ref t if *t == Type::NUMERIC => {
+            try_extract::<PgNumeric>(row, index, |v| JsonValue::String(v.0))
+        }
         // All other scalar types are already lossless — reuse the display path.
         _ => extract_simple_kind(col_type, row, index),
     }
@@ -1100,6 +1110,155 @@ impl<'a> FromSql<'a> for Money {
 impl From<Money> for JsonValue {
     fn from(value: Money) -> Self {
         i64_to_json(value.0)
+    }
+}
+
+/// NUMERIC's base-10000 wire format, decoded to its exact decimal text for the
+/// lossless `read_rows` path (#214 item 1). `rust_decimal::Decimal` (the
+/// display path's decoder, `extract_simple_kind`) holds a 96-bit mantissa
+/// (~28–29 significant digits) and cannot represent `NaN`, so a
+/// `numeric(38,10)` value over 29 digits or a `NaN` makes `Decimal::from_sql`
+/// return `Err`; `try_extract`'s `String` fallback rejects `NUMERIC`, so the
+/// cell silently becomes `Null`. This decoder reads the wire bytes directly
+/// and builds the decimal string with no big-number crate, reproducing
+/// PostgreSQL 16's `numeric_out`/`get_str_from_var` (`numeric.c`,
+/// `DEC_DIGITS = 4`, `NBASE = 10000`) so a wide value or `NaN` survives the
+/// copy instead of turning into `NULL`.
+pub(crate) struct PgNumeric(pub String);
+
+/// NUMERIC sign flags, from `numeric.c` / `rust_decimal`'s driver.
+const NUMERIC_NEG: u16 = 0x4000;
+const NUMERIC_SPECIAL: u16 = 0xC000;
+const NUMERIC_NAN: u16 = 0xC000;
+const NUMERIC_PINF: u16 = 0xD000;
+const NUMERIC_NINF: u16 = 0xF000;
+
+impl<'a> FromSql<'a> for PgNumeric {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        use std::io::Cursor;
+        let mut cur = Cursor::new(raw);
+        let two = |c: &mut Cursor<&[u8]>| -> std::io::Result<u16> {
+            let mut b = [0u8; 2];
+            std::io::Read::read_exact(c, &mut b)?;
+            Ok(u16::from_be_bytes(b))
+        };
+
+        let ndigits = two(&mut cur)?;
+        let weight = two(&mut cur)? as i16;
+        let sign = two(&mut cur)?;
+        let dscale = two(&mut cur)?;
+
+        // Specials (NaN, ±Infinity): `numeric_out` returns the bare string;
+        // dscale is ignored. A value whose sign has the special high bits is a
+        // special regardless of its digit array.
+        if (sign & NUMERIC_SPECIAL) == NUMERIC_SPECIAL {
+            return Ok(Self(match sign {
+                NUMERIC_NAN => "NaN".to_string(),
+                NUMERIC_PINF => "Infinity".to_string(),
+                NUMERIC_NINF => "-Infinity".to_string(),
+                _ => "NaN".to_string(),
+            }));
+        }
+
+        let mut digits = Vec::with_capacity(ndigits as usize);
+        for _ in 0..ndigits {
+            digits.push(two(&mut cur)?);
+        }
+
+        // Reproduce `get_str_from_var` (PostgreSQL 16, `DEC_DIGITS == 4`).
+        let mut out = String::new();
+        if sign == NUMERIC_NEG {
+            out.push('-');
+        }
+
+        // Integer part: iterate d = 0..=weight, reading digit d from the
+        // array when in range, else 0. The first group suppresses leading
+        // zeros; if weight < 0 a single '0' is emitted.
+        let mut d: i32 = 0;
+        if weight < 0 {
+            out.push('0');
+        } else {
+            while d <= weight as i32 {
+                let dig = if (d as usize) < digits.len() {
+                    digits[d as usize]
+                } else {
+                    0
+                };
+                let mut putit = d > 0;
+                // Extract the four decimal digits of this base-10000 group,
+                // most-significant first, suppressing leading zeros only in the
+                // first group (`d == 0`).
+                let mut rem = dig;
+                let d1 = rem / 1000;
+                rem -= d1 * 1000;
+                putit |= d1 > 0;
+                if putit {
+                    out.push((b'0' + d1 as u8) as char);
+                }
+                let d1 = rem / 100;
+                rem -= d1 * 100;
+                putit |= d1 > 0;
+                if putit {
+                    out.push((b'0' + d1 as u8) as char);
+                }
+                let d1 = rem / 10;
+                rem -= d1 * 10;
+                putit |= d1 > 0;
+                if putit {
+                    out.push((b'0' + d1 as u8) as char);
+                }
+                out.push((b'0' + rem as u8) as char);
+                d += 1;
+            }
+        }
+
+        // Fractional part: if dscale > 0, emit '.' then exactly dscale digits
+        // (four per group, continuing `d` past the integer groups and reading 0
+        // for missing digits). Truncate to dscale total.
+        if dscale > 0 {
+            out.push('.');
+            let mut emitted = 0u16;
+            while emitted < dscale {
+                let dig = if d >= 0 && (d as usize) < digits.len() {
+                    digits[d as usize]
+                } else {
+                    0
+                };
+                let mut rem = dig;
+                let d1 = rem / 1000;
+                rem -= d1 * 1000;
+                if emitted < dscale {
+                    out.push((b'0' + d1 as u8) as char);
+                    emitted += 1;
+                }
+                let d1 = rem / 100;
+                rem -= d1 * 100;
+                if emitted < dscale {
+                    out.push((b'0' + d1 as u8) as char);
+                    emitted += 1;
+                }
+                let d1 = rem / 10;
+                rem -= d1 * 10;
+                if emitted < dscale {
+                    out.push((b'0' + d1 as u8) as char);
+                    emitted += 1;
+                }
+                if emitted < dscale {
+                    out.push((b'0' + rem as u8) as char);
+                    emitted += 1;
+                }
+                d += 1;
+            }
+        }
+
+        Ok(Self(out))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::NUMERIC
     }
 }
 
