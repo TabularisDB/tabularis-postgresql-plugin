@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.0.0-rc.15] — 2026-12-01
 
 ### Added
 
@@ -89,6 +89,14 @@
 
 ### Fixed
 
+- Data-modifying CTE statements (`WITH ... INSERT/UPDATE/DELETE ...`) no
+  longer get SQL pagination appended (#212). A `WITH ... INSERT ... RETURNING`
+  with a `limit` param got `LIMIT` appended after `RETURNING`, causing a syntax
+  error; a `WITH changed AS (UPDATE ... RETURNING ...) SELECT ...` re-executed
+  the update on every page, doubling writes. The plugin now parses the CTE
+  structure and pages only read-only CTEs (every body and the outer command are
+  `SELECT`/`VALUES`/`TABLE`). Data-modifying CTEs and unparseable statements
+  fall back to client-side row capping with `pagination: null`.
 - `DATE`, `TIMESTAMP` and `TIMESTAMPTZ` values beyond year 9999 no longer decode
   to `null` (#200). The interim `jiff` port (RUSTSEC-2026-0543) bounded years to
   ±9999, so valid PostgreSQL dates up to ~5.88M AD (DATE) / ~294276 AD
