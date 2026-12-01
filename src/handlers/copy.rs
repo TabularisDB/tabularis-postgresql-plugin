@@ -476,6 +476,20 @@ async fn build_and_execute_chunks(
             let row_obj = row
                 .as_object()
                 .ok_or_else(|| "insert_records: every row must be a JSON object".to_string())?;
+            // Reject rows with extra keys not in rows[0] — they would be
+            // silently dropped (the column list comes from rows[0] only).
+            if row_obj.len() > n_cols {
+                let extra: Vec<&str> = row_obj
+                    .keys()
+                    .filter(|k| !types.columns.iter().any(|c| c == k.as_str()))
+                    .map(String::as_str)
+                    .collect();
+                return Err(format!(
+                    "insert_records: row has {} extra column(s) not in rows[0]: {}",
+                    extra.len(),
+                    extra.join(", ")
+                ));
+            }
             let mut fragments: Vec<String> = Vec::with_capacity(n_cols);
             for col in &types.columns {
                 // A row missing a column present in rows[0] is a schema
