@@ -144,6 +144,13 @@ pub async fn handle_line(line: &str) -> Option<Value> {
         "execute_query_batch" => handlers::query::execute_query_batch(id, &params).await,
         "release_session" => handlers::query::release_session(id, &params).await,
         "explain_query" => handlers::query::explain_query(id, &params).await,
+        // Lossless, optionally-snapshot read for host-driven table-to-table
+        // copy (#207). Gated by the `table_copy` capability on the host side.
+        "read_rows" => handlers::copy::read_rows(id, &params).await,
+        // Batch typed insert for the table-copy write side (#207). Gated by
+        // the `table_copy` capability; runs in one transaction so a failed
+        // batch writes nothing.
+        "insert_records" => handlers::copy::insert_records(id, &params).await,
         // Fire-and-forget notification: the host sends this when its plugin-call
         // timeout fires so the plugin cancels the server-side statement (#126).
         // A true notification carries no top-level `id`; `handle_line` detects

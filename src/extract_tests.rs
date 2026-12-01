@@ -1996,3 +1996,154 @@ fn time_truncates_fractional_seconds() {
     let t = crate::extract::PgTime::from_sql(&Type::TIME, &bytes).unwrap();
     assert_eq!(serde_json::Value::from(t), serde_json::json!("13:45:30"));
 }
+
+// --- Lossless Full temporal types (table-copy read path, issue #207) ---
+//
+// `PgTimeFull`/`PgTimestampFull`/`PgTimestampTzFull` retain sub-second micros
+// (the display `PgTime`/`PgTimestamp`/`PgTimestampTz` drop them) and emit
+// `.ffffff` when nonzero (matching `TimeTz`/`Interval`). `PgTimestampTzFull`
+// appends `+00:00` (the display path drops the offset). These power
+// `extract_value_lossless`, used by `read_rows`.
+
+#[test]
+fn pg_time_full_keeps_fractional_seconds() {
+    use tokio_postgres::types::FromSql;
+    // 13:45:30.345678 = 49_530_345_678 µs since midnight.
+    let bytes = 49_530_345_678_i64.to_be_bytes();
+    let t = crate::extract::PgTimeFull::from_sql(&Type::TIME, &bytes).unwrap();
+    assert_eq!(
+        serde_json::Value::from(t),
+        serde_json::json!("13:45:30.345678")
+    );
+}
+
+#[test]
+fn pg_time_full_omits_fraction_when_zero() {
+    use tokio_postgres::types::FromSql;
+    // 13:45:30 exactly — no fractional part, no `.ffffff`.
+    let bytes = 49_530_000_000_i64.to_be_bytes();
+    let t = crate::extract::PgTimeFull::from_sql(&Type::TIME, &bytes).unwrap();
+    assert_eq!(serde_json::Value::from(t), serde_json::json!("13:45:30"));
+}
+
+#[test]
+fn pg_time_full_trims_trailing_zeros_in_fraction() {
+    use tokio_postgres::types::FromSql;
+    // 13:45:30.100000 = 100,000 µs → ".1" (trailing zeros trimmed).
+    let bytes = 49_530_100_000_i64.to_be_bytes();
+    let t = crate::extract::PgTimeFull::from_sql(&Type::TIME, &bytes).unwrap();
+    assert_eq!(serde_json::Value::from(t), serde_json::json!("13:45:30.1"));
+}
+
+#[test]
+fn pg_time_full_zero_pads_leading_zeros_in_fraction() {
+    use tokio_postgres::types::FromSql;
+    // 13:45:30.000100 = 100 µs → ".0001" (zero-padded to 6, then trimmed).
+    // Without the zero-pad, to_string() would give "100" → "1" → ".1",
+    // which PostgreSQL parses as 100,000 µs — a 1000× error.
+    let bytes = 49_530_000_100_i64.to_be_bytes();
+    let t = crate::extract::PgTimeFull::from_sql(&Type::TIME, &bytes).unwrap();
+    assert_eq!(
+        serde_json::Value::from(t),
+        serde_json::json!("13:45:30.0001")
+    );
+}
+
+#[test]
+fn pg_timestamp_full_zero_pads_leading_zeros_in_fraction() {
+    use tokio_postgres::types::FromSql;
+    // 2026-11-29 13:45:30.000100 = 849275130000100 µs since 2000-01-01.
+    let bytes = 849_275_130_000_100_i64.to_be_bytes();
+    let t = crate::extract::PgTimestampFull::from_sql(&Type::TIMESTAMP, &bytes).unwrap();
+    assert_eq!(
+        serde_json::Value::from(t),
+        serde_json::json!("2026-11-29 13:45:30.0001")
+    );
+}
+
+#[test]
+fn pg_timestamp_full_keeps_fractional_seconds() {
+    use tokio_postgres::types::FromSql;
+    // 2026-11-29 13:45:30.345678 = 849275130345678 µs since 2000-01-01.
+    let bytes = 849_275_130_345_678_i64.to_be_bytes();
+    let t = crate::extract::PgTimestampFull::from_sql(&Type::TIMESTAMP, &bytes).unwrap();
+    assert_eq!(
+        serde_json::Value::from(t),
+        serde_json::json!("2026-11-29 13:45:30.345678")
+    );
+}
+
+#[test]
+fn pg_timestamp_full_omits_fraction_when_zero() {
+    use tokio_postgres::types::FromSql;
+    let bytes = 849_275_130_000_000_i64.to_be_bytes();
+    let t = crate::extract::PgTimestampFull::from_sql(&Type::TIMESTAMP, &bytes).unwrap();
+    assert_eq!(
+        serde_json::Value::from(t),
+        serde_json::json!("2026-11-29 13:45:30")
+    );
+}
+
+#[test]
+fn pg_timestamptz_full_keeps_fractional_seconds_and_offset() {
+    use tokio_postgres::types::FromSql;
+    // Same wire as TIMESTAMP (UTC micros); output appends +00:00.
+    let bytes = 849_275_130_345_678_i64.to_be_bytes();
+    let t = crate::extract::PgTimestampTzFull::from_sql(&Type::TIMESTAMPTZ, &bytes).unwrap();
+    assert_eq!(
+        serde_json::Value::from(t),
+        serde_json::json!("2026-11-29 13:45:30.345678+00:00")
+    );
+}
+
+#[test]
+fn pg_timestamptz_full_omits_fraction_when_zero_but_keeps_offset() {
+    use tokio_postgres::types::FromSql;
+    let bytes = 849_275_130_000_000_i64.to_be_bytes();
+    let t = crate::extract::PgTimestampTzFull::from_sql(&Type::TIMESTAMPTZ, &bytes).unwrap();
+    // No fractional seconds, but the +00:00 offset is always present.
+    assert_eq!(
+        serde_json::Value::from(t),
+        serde_json::json!("2026-11-29 13:45:30+00:00")
+    );
+}
+
+#[test]
+fn pg_timestamp_full_rejects_infinity_sentinel() {
+    use tokio_postgres::types::FromSql;
+    assert!(
+        crate::extract::PgTimestampFull::from_sql(&Type::TIMESTAMP, &i64::MAX.to_be_bytes())
+            .is_err()
+    );
+    assert!(
+        crate::extract::PgTimestampFull::from_sql(&Type::TIMESTAMP, &i64::MIN.to_be_bytes())
+            .is_err()
+    );
+}
+
+#[test]
+fn pg_timestamptz_full_rejects_infinity_sentinel() {
+    use tokio_postgres::types::FromSql;
+    assert!(crate::extract::PgTimestampTzFull::from_sql(
+        &Type::TIMESTAMPTZ,
+        &i64::MAX.to_be_bytes()
+    )
+    .is_err());
+    assert!(crate::extract::PgTimestampTzFull::from_sql(
+        &Type::TIMESTAMPTZ,
+        &i64::MIN.to_be_bytes()
+    )
+    .is_err());
+}
+
+#[test]
+fn pg_timestamp_full_year_10000_keeps_plus_sign() {
+    use tokio_postgres::types::FromSql;
+    // 10000-01-01 00:00:00 = 2921940 days * 86_400_000_000 µs/day.
+    let bytes = (2_921_940_i64 * 86_400_000_000).to_be_bytes();
+    let t = crate::extract::PgTimestampFull::from_sql(&Type::TIMESTAMP, &bytes).unwrap();
+    assert_eq!(
+        serde_json::Value::from(t),
+        serde_json::json!("+10000-01-01 00:00:00")
+    );
+}

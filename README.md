@@ -196,6 +196,8 @@ instead of reconnecting.
 | `get_triggers` / `get_trigger_definition` / `create_trigger` / `drop_trigger` | Trigger lifecycle |
 | `execute_query` / `execute_query_batch` / `explain_query` | Query execution, multi-statement batches, and query plans. Both query methods accept an optional `session_id` that keeps the connection while an explicit transaction is open |
 | `execute_read_only_query` | Same request and response as `execute_query`, run in a transaction the database itself will not let write (see [Protected read-only queries](#protected-read-only-queries)) |
+| `read_rows` | Lossless, optionally-snapshot read for host-driven table-to-table copy (see [Table copy](#table-copy)). Returns full-precision values (`timestamp(6)` fractional seconds, `timestamptz` offset, full `bytea`) plus the PostgreSQL type name + OID per column. An optional `session_id` pins a `REPEATABLE READ READ ONLY` snapshot across pages; release with `release_session`. Gated by the `table_copy` capability |
+| `insert_records` | Batch typed insert for the table-copy write side (see [Table copy](#table-copy)). Reuses the type-aware binding cascade with column types discovered once per batch, in one transaction so a failed batch writes none of its rows. Gated by the `table_copy` capability |
 | `release_session` | Rolls back and releases the connection a session pinned for an open transaction |
 | `insert_record` / `update_record` / `delete_record` | Row-level CRUD with type-aware value binding |
 | `get_create_table_sql` / `get_add_column_sql` / `get_alter_column_sql` / `get_create_index_sql` / `get_create_foreign_key_sql` / `drop_index` / `drop_foreign_key` | DDL generation and execution |
@@ -321,6 +323,50 @@ other statement runs on the shared pool, where `BEGIN` pins the backend for the
 call. A closed connection does not close the backend behind a pooler, so the call
 releases the session-level advisory locks and `PREPARE`d statements it created in
 the same message as its `ROLLBACK`.
+
+### Table copy
+
+`read_rows` (read) and `insert_records` (write) are the lossless copy path for
+host-driven table-to-table copy (issue #207), declared via the `table_copy`
+capability. The host gates its Transfer feature on that capability and calls
+`read_rows` instead of `execute_query` when it needs a copy-grade read, and
+`insert_records` to write rows back to a PostgreSQL target.
+
+`execute_query` formats values for display — it truncates `bytea` to a 10 KB
+preview, drops fractional seconds on `time`/`timestamp`, and drops both the
+fractional seconds and the timezone offset on `timestamptz`. A copy built on that
+format cannot meet the "reject any lossy conversion" rule the table transfer was
+reviewed against. `read_rows` instead returns:
+
+- `timestamp(6)` / `time` with full fractional seconds (`HH:MM:SS.ffffff` when
+  nonzero)
+- `timestamptz` with the `+00:00` UTC offset (the wire value is UTC)
+- `bytea` base64-encoded in full (not the 10 KB preview)
+- `numeric`, `int8`, `float8`, `bool`, `text`, `uuid`, `json`/`jsonb` exactly
+- the PostgreSQL type name and OID per column, so the host can plan the
+  conversion
+
+With a `session_id`, the first page opens a `BEGIN ISOLATION LEVEL REPEATABLE
+READ READ ONLY` transaction on a pinned connection; subsequent pages reuse
+that connection and its snapshot, so rows are not skipped or repeated when the
+source table changes between pages. Release the snapshot with `release_session`
+(ROLLBACK). Without a `session_id`, the read is one-shot and not a snapshot.
+
+`insert_records` is the batch typed insert for the write side. It takes a
+`table`, an optional `schema`, and a `rows` array of `{column: value, ...}`
+objects (the host builds them from a `read_rows` result set). It reuses the
+type-aware `bind_pg_value` cascade with column types discovered once per batch,
+in one transaction on a one-shot connection (`BEGIN` → chunked `INSERT`s →
+`COMMIT`, `ROLLBACK` on any error), so a batch that fails writes none of its
+rows. The column list is derived from the first row's keys; every row must have
+the same keys (a row missing a column is an error, not a silent NULL). The
+`BLOB:...:base64` format from `read_rows` round-trips through
+`bind_pg_value`'s `decode_blob_wire_format`, so a PG→PG copy preserves every
+value — `bytea`, full-precision timestamps, `numeric`, etc.
+
+Arrays, ranges, and composites of temporals stay lossy in this release (they
+delegate to the display path on the read side); the copy acceptance criteria are
+scalar columns.
 
 ## Building from Source
 
