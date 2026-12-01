@@ -68,21 +68,28 @@ fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
 }
 
-/// Splits `sql` into tokens with their byte spans. Anything unterminated (a
-/// string, a quoted identifier, a block comment) runs to the end of the text.
-fn lex(sql: &str) -> Vec<Tok> {
+/// Token spans and whether their boundaries are unambiguous. Unterminated
+/// strings, quoted identifiers and block comments run to the end of the text.
+fn lex(sql: &str) -> (Vec<Tok>, bool) {
     let chars: Vec<(usize, char)> = sql.char_indices().collect();
     let at = |i: usize| chars.get(i).map(|&(_, c)| c);
     let offset = |i: usize| chars.get(i).map_or(sql.len(), |&(o, _)| o);
     let mut toks = Vec::new();
+    let mut reliable = true;
     let mut i = 0;
     while i < chars.len() {
-        let (start_offset, c) = chars[i];
+        let (start_offset, mut c) = chars[i];
         if is_space(c) {
             i += 1;
             continue;
         }
         let start = i;
+        // A Unicode-delimited identifier starts at U, but otherwise follows
+        // the same quoting rules (including doubled quotes) as "name".
+        if matches!(c, 'u' | 'U') && at(i + 1) == Some('&') && at(i + 2) == Some('"') {
+            i += 2;
+            c = '"';
+        }
         let kind = if c == '-' && at(i + 1) == Some('-') {
             // PostgreSQL ends a `--` comment at `\n` or `\r`.
             while at(i).is_some_and(|c| c != '\n' && c != '\r') {
@@ -106,9 +113,10 @@ fn lex(sql: &str) -> Vec<Tok> {
                 }
             }
             i = i.min(chars.len());
+            reliable &= depth == 0;
             Kind::BlockComment
         } else if is_word_char(c) {
-            while at(i).is_some_and(is_word_char) {
+            while at(i).is_some_and(|c| is_word_char(c) || c == '$') {
                 i += 1;
             }
             Kind::Word
@@ -118,8 +126,9 @@ fn lex(sql: &str) -> Vec<Tok> {
             let escapes = c == '\''
                 && start > 0
                 && matches!(chars[start - 1].1, 'e' | 'E')
-                && !(start > 1 && is_word_char(chars[start - 2].1));
+                && !(start > 1 && (is_word_char(chars[start - 2].1) || chars[start - 2].1 == '$'));
             i += 1;
+            let mut closed = false;
             while i < chars.len() {
                 if escapes && chars[i].1 == '\\' {
                     i += 2;
@@ -128,13 +137,20 @@ fn lex(sql: &str) -> Vec<Tok> {
                         i += 2;
                     } else {
                         i += 1;
+                        closed = true;
                         break;
                     }
                 } else {
+                    // In a plain string, backslash before a quote can change
+                    // its boundary when standard_conforming_strings is off.
+                    if c == '\'' && !escapes && chars[i].1 == '\\' && at(i + 1) == Some('\'') {
+                        reliable = false;
+                    }
                     i += 1;
                 }
             }
             i = i.min(chars.len());
+            reliable &= closed;
             Kind::Other
         } else if c == '$'
             && !(start > 0 && (is_word_char(chars[start - 1].1) || chars[start - 1].1 == '$'))
@@ -156,6 +172,7 @@ fn lex(sql: &str) -> Vec<Tok> {
                 {
                     i += 1;
                 }
+                reliable &= i < chars.len();
                 i = (i + tag.len()).min(chars.len());
             } else {
                 i += 1;
@@ -174,7 +191,120 @@ fn lex(sql: &str) -> Vec<Tok> {
             end: offset(i),
         });
     }
-    toks
+    (toks, reliable)
+}
+
+/// Page a WITH statement only when each CTE body and the final command are queries.
+pub(crate) fn can_page_cte(sql: &str) -> bool {
+    let (tokens, reliable) = lex(sql);
+    if !reliable {
+        return false;
+    }
+    let mut code = tokens
+        .iter()
+        .filter(|t| !matches!(t.kind, Kind::LineComment | Kind::BlockComment))
+        .map(|t| &sql[t.start..t.end])
+        .peekable();
+    code.peek().is_some_and(|t| t.eq_ignore_ascii_case("WITH"))
+        && read_query(&mut code, 0)
+        && code.all(|t| t == ";")
+}
+
+fn read_query<'a>(
+    code: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+    level: usize,
+) -> bool {
+    // Bound recursion through nested WITH clauses or parenthesized queries.
+    if level > 64 {
+        return false;
+    }
+    if code.next_if(|t| t.eq_ignore_ascii_case("WITH")).is_some() {
+        code.next_if(|t| t.eq_ignore_ascii_case("RECURSIVE"));
+        loop {
+            if !take_identifier(code) {
+                return false;
+            }
+            if code.next_if_eq(&"(").is_some() {
+                loop {
+                    if !take_identifier(code) {
+                        return false;
+                    }
+                    if code.next_if_eq(&",").is_none() {
+                        break;
+                    }
+                }
+                if code.next_if_eq(&")").is_none() {
+                    return false;
+                }
+            }
+            if code.next_if(|t| t.eq_ignore_ascii_case("AS")).is_none() {
+                return false;
+            }
+            let has_not = code.next_if(|t| t.eq_ignore_ascii_case("NOT")).is_some();
+            if code
+                .next_if(|t| t.eq_ignore_ascii_case("MATERIALIZED"))
+                .is_none()
+                && has_not
+            {
+                return false;
+            }
+            if code.next_if_eq(&"(").is_none()
+                || !read_query(code, level + 1)
+                || code.next_if_eq(&")").is_none()
+            {
+                return false;
+            }
+            if code.next_if_eq(&",").is_none() {
+                break;
+            }
+        }
+    }
+    if code.next_if_eq(&"(").is_some() {
+        if !read_query(code, level + 1) || code.next_if_eq(&")").is_none() {
+            return false;
+        }
+    } else if !code.next().is_some_and(|t| {
+        ["SELECT", "VALUES", "TABLE"]
+            .iter()
+            .any(|k| t.eq_ignore_ascii_case(k))
+    }) {
+        return false;
+    }
+    let mut depth = 0;
+    let mut previous = "";
+    let mut expects_label = false;
+    while let Some(t) = code.next_if(|t| *t != ";" && (*t != ")" || depth > 0)) {
+        match t {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            word if word.eq_ignore_ascii_case("INTO") && !expects_label => return false,
+            _ => {}
+        }
+        // AS and field selection accept keyword labels, even AS itself.
+        // A trailing decimal point in SELECT 1. INTO is part of the number.
+        expects_label = (!expects_label && t.eq_ignore_ascii_case("AS"))
+            || (t == "." && (is_identifier(previous) || matches!(previous, ")" | "]")));
+        previous = t;
+    }
+    depth == 0
+}
+
+fn is_identifier(token: &str) -> bool {
+    token.starts_with('"') || token.starts_with(|c: char| is_word_char(c) && !c.is_ascii_digit())
+}
+
+fn take_identifier<'a>(code: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> bool {
+    let Some(name) = code.next_if(|t| is_identifier(t)) else {
+        return false;
+    };
+    if (name.starts_with("U&\"") || name.starts_with("u&\""))
+        && code
+            .next_if(|t| t.eq_ignore_ascii_case("UESCAPE"))
+            .is_some()
+    {
+        return code.next_if(|t| t.starts_with('\'')).is_some();
+    }
+    true
 }
 
 /// A query split into the part to page, the user's own trailing `LIMIT` and
@@ -190,7 +320,7 @@ struct Parsed<'a> {
 }
 
 fn parse(sql: &str) -> Parsed<'_> {
-    let toks = lex(sql);
+    let (toks, _) = lex(sql);
     let code: Vec<&Tok> = toks
         .iter()
         .filter(|t| !matches!(t.kind, Kind::LineComment | Kind::BlockComment))
