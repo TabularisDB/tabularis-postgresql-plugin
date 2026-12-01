@@ -3,7 +3,7 @@
 //! exercise the request-validation surface that does NOT need a connection:
 //! an empty/missing `query` returns a clear error before any DB call.
 
-use crate::handlers::copy::read_rows;
+use crate::handlers::copy::{insert_records, read_rows};
 use serde_json::{json, Value};
 
 #[tokio::test]
@@ -42,5 +42,28 @@ async fn read_rows_rejects_a_non_result_set_query_before_reaching_the_db() {
     assert!(
         resp.get("error").is_some(),
         "non-result-set should not succeed: {resp}"
+    );
+}
+
+#[tokio::test]
+async fn insert_records_rejects_an_empty_table() {
+    let params = json!({ "table": "", "rows": [{"a": 1}] });
+    let resp = insert_records(json!(1), &params).await;
+    assert!(
+        resp.get("error").is_some(),
+        "empty table should error: {resp}"
+    );
+}
+
+#[tokio::test]
+async fn insert_records_rejects_a_non_object_row() {
+    // A non-object row is caught by the bind loop; with bogus connection params
+    // the column-type discovery may fail first, but a non-object row never
+    // silently succeeds. (With real params this is the validation that fires.)
+    let params = json!({ "table": "t", "rows": [42] });
+    let resp = insert_records(json!(1), &params).await;
+    assert!(
+        resp.get("error").is_some(),
+        "non-object row should error: {resp}"
     );
 }

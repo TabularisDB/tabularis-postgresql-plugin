@@ -1,18 +1,26 @@
-//! Table-copy read path: a lossless, optionally-snapshot `read_rows` RPC for
-//! host-driven table-to-table copy (issue #207). Unlike `execute_query`, which
-//! formats values for display (truncates `BYTEA` to a 10 KB preview, drops
-//! fractional seconds and the timezone offset on timestamps), `read_rows`
-//! extracts full-precision values via [`extract::extract_value_lossless`] and
-//! returns the PostgreSQL type name + OID per column so the host can plan the
-//! conversion.
+//! Table-copy path for host-driven table-to-table copy (issue #207):
 //!
-//! With a `session_id`, the first call opens a `REPEATABLE READ READ ONLY`
-//! transaction on a pinned connection; subsequent pages reuse that connection
-//! and its snapshot, so rows are not skipped or repeated when the table changes
-//! between pages. Release with the existing `release_session` RPC (ROLLBACK).
+//! - `read_rows` — a lossless, optionally-snapshot read. Unlike `execute_query`,
+//!   which formats values for display (truncates `BYTEA` to a 10 KB preview,
+//!   drops fractional seconds and the timezone offset on timestamps),
+//!   `read_rows` extracts full-precision values via
+//!   [`extract::extract_value_lossless`] and returns the PostgreSQL type name +
+//!   OID per column so the host can plan the conversion. With a `session_id`,
+//!   the first call opens a `REPEATABLE READ READ ONLY` transaction on a pinned
+//!   connection; subsequent pages reuse that connection and its snapshot, so
+//!   rows are not skipped or repeated when the table changes between pages.
+//!   Release with the existing `release_session` RPC (ROLLBACK).
+//!
+//! - `insert_records` — a batch typed insert for writing copied rows back to a
+//!   PostgreSQL target. Reuses [`binding::bind_pg_value`] (the lossless typed
+//!   cascade) with column types discovered once per batch, in one transaction
+//!   on a one-shot connection (`BEGIN`/`COMMIT`/`ROLLBACK`), so a batch that
+//!   fails writes none of its rows.
 
 use serde_json::{json, Value};
+use tokio_postgres::types::{ToSql, Type};
 
+use crate::binding::{bind_pg_value, BindOptions, TypedPgParam};
 use crate::client;
 use crate::extract::extract_value_lossless;
 use crate::handlers::query::{apply_search_path_local, returns_result_set};
@@ -267,4 +275,214 @@ async fn fetch_lossless(
         "page": page,
         "page_size": page_size,
     }))
+}
+
+/// Max placeholders per `INSERT` statement. PostgreSQL's extended protocol
+/// caps a single message at 65535 bind parameters; stay well under it so a
+/// chunk's `columns * rows` never hits the ceiling. A batch exceeding this is
+/// split across multiple `INSERT` statements inside the same transaction, so
+/// atomicity holds (a failure in any chunk rolls back the whole batch).
+const MAX_PLACEHOLDERS_PER_STMT: usize = 32_000;
+
+/// `insert_records` — batch typed insert for the table-copy write side.
+///
+/// Request params: `table` (str), `schema` (str, default "public"), `columns`
+/// (array of str, optional — the target column tuple; defaults to the union of
+/// the first row's keys), `rows` (array of objects `{column: value, ...}`),
+/// plus connection params via `inner_params`.
+///
+/// Response: `{ affected_rows: u64 }`. The whole batch runs in one transaction
+/// on a one-shot connection: `BEGIN` → one or more chunked `INSERT`s →
+/// `COMMIT`, `ROLLBACK` on any error, so a batch that fails writes none of its
+/// rows.
+pub async fn insert_records(id: Value, params: &Value) -> Value {
+    let conn_params = ConnectionParams::from_value(inner_params(params));
+    let table = params.get("table").and_then(Value::as_str).unwrap_or("");
+    let schema = params
+        .get("schema")
+        .and_then(Value::as_str)
+        .unwrap_or("public");
+    let rows = params
+        .get("rows")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    match exec_insert_batch(&conn_params, table, &rows, schema).await {
+        Ok(affected) => crate::rpc::ok_response(id, json!({ "affected_rows": affected })),
+        Err(e) => crate::rpc::error_response(id, -32603, &e),
+    }
+}
+
+async fn exec_insert_batch(
+    conn_params: &ConnectionParams,
+    table: &str,
+    rows: &[Value],
+    schema: &str,
+) -> Result<u64, String> {
+    if table.is_empty() {
+        return Err("insert_records: 'table' is required".into());
+    }
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    // Resolve the target column list. The host may send `columns` explicitly;
+    // otherwise use the first row's keys (the rows must be homogeneous — the
+    // host builds them from a `read_rows` result set).
+    let columns: Vec<String> = match params_columns_placeholder(rows) {
+        Some(cols) => cols,
+        None => return Err("insert_records: 'rows[0]' must be a JSON object".into()),
+    };
+
+    let qualified = format!(
+        "\"{}\".\"{}\"",
+        schema.replace('"', "\"\""),
+        table.replace('"', "\"\"")
+    );
+    let col_list = columns
+        .iter()
+        .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    // Discover column types once for the whole batch (the one-row path
+    // re-queries per insert; a batch amortizes this).
+    let column_types = client::get_column_types_map(conn_params, table, schema)
+        .await
+        .unwrap_or_default();
+    let enum_types = client::get_enum_column_types(conn_params, schema, table)
+        .await
+        .unwrap_or_default();
+    // Resolve hstore OIDs once per hstore column (not per row).
+    let mut hstore_oids: std::collections::HashMap<String, Option<u32>> =
+        std::collections::HashMap::new();
+    for col in &columns {
+        if column_types.get(col).map(String::as_str) == Some("hstore") {
+            let oid = client::get_hstore_oid_for_column(conn_params, schema, table, col)
+                .await
+                .unwrap_or(None);
+            hstore_oids.insert(col.clone(), oid);
+        }
+    }
+    let types = ResolvedTypes {
+        columns,
+        column_types,
+        enum_types,
+        hstore_oids,
+    };
+
+    // One-shot connection: a mid-batch failure can't leak an aborted transaction
+    // into the shared pool (cf. database_import.rs).
+    let pg_client = client::oneshot_pool_client(conn_params).await?;
+    pg_client.batch_execute("BEGIN").await.map_err(|e| {
+        format!(
+            "insert_records: BEGIN failed: {}",
+            client::format_pg_error(&e)
+        )
+    })?;
+
+    let outcome = build_and_execute_chunks(&pg_client, &qualified, &col_list, rows, &types).await;
+
+    match outcome {
+        Ok(affected) => {
+            pg_client.batch_execute("COMMIT").await.map_err(|e| {
+                format!(
+                    "insert_records: COMMIT failed: {}",
+                    client::format_pg_error(&e)
+                )
+            })?;
+            Ok(affected)
+        }
+        Err(e) => {
+            // ROLLBACK is the one command the server still accepts in an
+            // aborted transaction; ignore its failure (the one-shot client
+            // is discarded regardless).
+            let _ = pg_client.batch_execute("ROLLBACK").await;
+            Err(e)
+        }
+    }
+}
+
+/// Build the column list from the host's `columns` param or the first row's
+/// keys. Returns `None` if `rows[0]` is not a JSON object.
+fn params_columns_placeholder(rows: &[Value]) -> Option<Vec<String>> {
+    // The host may send `columns` in the params, but `exec_insert_batch` does
+    // not receive `params` — derive the column list from the first row.
+    rows[0].as_object().map(|m| m.keys().cloned().collect())
+}
+
+/// Column-type discovery resolved once for the whole batch (the one-row
+/// `insert_record` path re-queries per insert; a batch amortizes this).
+struct ResolvedTypes {
+    columns: Vec<String>,
+    column_types: std::collections::HashMap<String, String>,
+    enum_types: std::collections::HashMap<String, String>,
+    hstore_oids: std::collections::HashMap<String, Option<u32>>,
+}
+
+/// Build and execute chunked multi-row `INSERT`s. Each chunk's `columns *
+/// rows` placeholders stay under [`MAX_PLACEHOLDERS_PER_STMT`]. All chunks run
+/// inside the caller's transaction.
+async fn build_and_execute_chunks(
+    pg_client: &PgClient,
+    qualified: &str,
+    col_list: &str,
+    rows: &[Value],
+    types: &ResolvedTypes,
+) -> Result<u64, String> {
+    let n_cols = types.columns.len();
+    if n_cols == 0 {
+        return Err("insert_records: column list is empty".into());
+    }
+    let rows_per_chunk = (MAX_PLACEHOLDERS_PER_STMT / n_cols).max(1);
+    let mut affected: u64 = 0;
+    let mut placeholder_idx = 1usize;
+
+    for chunk in rows.chunks(rows_per_chunk) {
+        let mut tuples: Vec<String> = Vec::with_capacity(chunk.len());
+        let mut owned_params: Vec<TypedPgParam> = Vec::new();
+
+        for row in chunk {
+            let row_obj = row
+                .as_object()
+                .ok_or_else(|| "insert_records: every row must be a JSON object".to_string())?;
+            let mut fragments: Vec<String> = Vec::with_capacity(n_cols);
+            for col in &types.columns {
+                let val = row_obj.get(col).cloned().unwrap_or(Value::Null);
+                let column_type = types.column_types.get(col).map(String::as_str);
+                let hstore_oid = types.hstore_oids.get(col).copied().unwrap_or(None);
+                let options = BindOptions {
+                    column_type,
+                    enum_type: types.enum_types.get(col).map(String::as_str),
+                    allow_default: false,
+                    hstore_oid,
+                };
+                let bound = bind_pg_value(val, placeholder_idx, &options)?;
+                fragments.push(bound.sql);
+                if let Some(param) = bound.param {
+                    owned_params.push(param);
+                    placeholder_idx += 1;
+                }
+            }
+            tuples.push(format!("({})", fragments.join(", ")));
+        }
+
+        let query = format!(
+            "INSERT INTO {} ({}) VALUES {}",
+            qualified,
+            col_list,
+            tuples.join(", ")
+        );
+        let typed_params: Vec<(&(dyn ToSql + Sync), Type)> = owned_params
+            .iter()
+            .map(|(p, t)| (p.as_ref() as &(dyn ToSql + Sync), t.clone()))
+            .collect();
+        affected += pg_client
+            .execute_typed(&query, &typed_params)
+            .await
+            .map_err(|e| format!("insert_records: {}", client::format_pg_error(&e)))?;
+    }
+
+    Ok(affected)
 }

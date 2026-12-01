@@ -586,6 +586,162 @@ async fn read_rows_session_holds_a_repeatable_read_snapshot_across_pages() {
     POOLS.lock().unwrap().remove(&key);
 }
 
+/// Full table-copy round-trip (#207): read a source table via `read_rows`
+/// (lossless), write the rows to a fresh target via `insert_records` (batch
+/// typed insert), read the target back via `read_rows`, and assert every value
+/// is identical. This proves the PG→PG copy contract end-to-end — the
+/// `BLOB:...:base64` format from `read_rows` round-trips through
+/// `bind_pg_value`'s `decode_blob_wire_format`, and the full-precision
+/// temporals bind back losslessly.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn read_rows_then_insert_records_copies_a_table_losslessly() {
+    use crate::client;
+    use crate::handlers::copy::{insert_records, read_rows};
+    use serde_json::{json, Value};
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password())
+        .expect("PG_PLUGIN_TEST_HOST not set — set PG_PLUGIN_TEST_HOST=127.0.0.1 (and optionally PG_PLUGIN_TEST_PORT/USER/DB) to run live tests");
+
+    let src = format!("plugin_test_207_src_{}", uuid::Uuid::new_v4().simple());
+    let dst = format!("plugin_test_207_dst_{}", uuid::Uuid::new_v4().simple());
+    let big_blob = "decode(repeat('AB', 11000), 'hex')".to_string();
+
+    let conn = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+    });
+
+    for stmt in [
+        format!("DROP TABLE IF EXISTS {src}"),
+        format!("DROP TABLE IF EXISTS {dst}"),
+        format!(
+            "CREATE TABLE {src} (\
+                id int8 primary key, ts6 timestamp(6), tstz timestamptz, \
+                blob bytea, n numeric(38,10), f float8, b bool, t text, u uuid\
+            )"
+        ),
+        // The destination has the same shape (a real copy preserves the schema).
+        format!(
+            "CREATE TABLE {dst} (\
+                id int8 primary key, ts6 timestamp(6), tstz timestamptz, \
+                blob bytea, n numeric(38,10), f float8, b bool, t text, u uuid\
+            )"
+        ),
+        format!(
+            "INSERT INTO {src} (id, ts6, tstz, blob, n, f, b, t, u) VALUES \
+             (1, '2026-11-29 13:45:30.345678', '2026-11-29 13:45:30.345678+00', \
+             {big_blob}, 12345678901234567890.1234567890, 2.5, true, \
+             'hello', '550e8400-e29b-41d4-a716-446655440000'), \
+             (2, '2000-01-01 00:00:00', '2000-01-01 00:00:00+00', \
+             decode(repeat('CD', 100), 'hex'), 0, 0, false, '', \
+             '00000000-0000-0000-0000-000000000000')"
+        ),
+    ] {
+        client::execute_typed(&params, &stmt, &[])
+            .await
+            .unwrap_or_else(|e| panic!("setup failed ({stmt}): {e}"));
+    }
+
+    // Step 1: read the source via read_rows (lossless, no snapshot needed).
+    let read_req = {
+        let mut r = conn.clone();
+        r["query"] = json!(format!(
+            "SELECT id, ts6, tstz, blob, n, f, b, t, u FROM {src} ORDER BY id"
+        ));
+        r["limit"] = json!(100);
+        r["page"] = json!(1);
+        r
+    };
+    let read_resp = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        read_rows(json!(1), &read_req),
+    )
+    .await
+    .expect("read_rows hung");
+    assert!(read_resp.get("error").is_none(), "read_rows: {read_resp}");
+    let src_rows = read_resp["result"]["rows"].as_array().unwrap().clone();
+    assert_eq!(src_rows.len(), 2, "source has 2 rows: {src_rows:?}");
+
+    // Step 2: write the rows to the destination via insert_records. Each row
+    // is a positional array from read_rows; convert to the {col: val} objects
+    // insert_records expects, using the column order read_rows reported.
+    let columns = read_resp["result"]["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let row_objs: Vec<Value> = src_rows
+        .iter()
+        .map(|row| {
+            let arr = row.as_array().unwrap();
+            let obj: serde_json::Map<String, Value> = columns
+                .iter()
+                .zip(arr.iter())
+                .map(|(col, val)| (col.clone(), val.clone()))
+                .collect();
+            Value::Object(obj)
+        })
+        .collect();
+    let insert_req = {
+        let mut r = conn.clone();
+        r["table"] = json!(dst.clone());
+        r["rows"] = json!(row_objs);
+        r
+    };
+    let insert_resp = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        insert_records(json!(2), &insert_req),
+    )
+    .await
+    .expect("insert_records hung");
+    assert!(
+        insert_resp.get("error").is_none(),
+        "insert_records: {insert_resp}"
+    );
+    assert_eq!(
+        insert_resp["result"]["affected_rows"],
+        json!(2),
+        "inserted 2 rows: {insert_resp}"
+    );
+
+    // Step 3: read the destination back and assert every value matches the
+    // source byte-for-byte.
+    let verify_req = {
+        let mut r = conn.clone();
+        r["query"] = json!(format!(
+            "SELECT id, ts6, tstz, blob, n, f, b, t, u FROM {dst} ORDER BY id"
+        ));
+        r["limit"] = json!(100);
+        r["page"] = json!(1);
+        r
+    };
+    let verify_resp = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        read_rows(json!(3), &verify_req),
+    )
+    .await
+    .expect("verify read_rows hung");
+    assert!(
+        verify_resp.get("error").is_none(),
+        "verify read_rows: {verify_resp}"
+    );
+    let dst_rows = verify_resp["result"]["rows"].as_array().unwrap();
+    assert_eq!(dst_rows.len(), 2, "destination has 2 rows: {dst_rows:?}");
+    assert_eq!(
+        dst_rows, &src_rows,
+        "PG→PG copy: every value must match the source"
+    );
+
+    let _ = client::execute_typed(&params, &format!("DROP TABLE IF EXISTS {src}"), &[]).await;
+    let _ = client::execute_typed(&params, &format!("DROP TABLE IF EXISTS {dst}"), &[]).await;
+    let key = connection_key(&params);
+    POOLS.lock().unwrap().remove(&key);
+}
+
 /// Exercises the transaction-pooler pinned path (`exec_query_pooled_txn`)
 /// against a *direct* Postgres. Setting `pooler_mode: "transaction"` routes
 /// result-set queries through `BEGIN; DEALLOCATE ALL; prepare; query_typed;

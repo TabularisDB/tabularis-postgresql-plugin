@@ -4,20 +4,25 @@
 
 ### Added
 
-- `read_rows` RPC and the `table_copy` capability (#207): a lossless,
-  optionally-snapshot read for host-driven table-to-table copy. Unlike
-  `execute_query`, which formats values for display, `read_rows` returns
+- `read_rows` RPC, `insert_records` RPC, and the `table_copy` capability
+  (#207): a lossless table-to-table copy path. `read_rows` returns
   full-precision values — `timestamp(6)`/`time` keep fractional seconds,
   `timestamptz` keeps the `+00:00` UTC offset, and `bytea` is base64-encoded in
   full (not the 10 KB preview) — plus the PostgreSQL type name and OID per
   column so the host can plan the conversion. With a `session_id`, the first
   page opens a `REPEATABLE READ READ ONLY` transaction on a pinned connection
   that subsequent pages reuse, so rows are not skipped or repeated when the
-  source table changes mid-copy; release with `release_session`. The host
-  gates the Transfer feature on the `table_copy` capability (companion to the
-  tabularis host change, tabularis#1625). Arrays, ranges, and composites of
-  temporals stay lossy in this PR (documented limitation; the copy
-  acceptance criteria are scalar columns).
+  source table changes mid-copy; release with `release_session`. `insert_records`
+  is the batch typed insert for the write side: it reuses the `bind_pg_value`
+  typed cascade with column types discovered once per batch, in one transaction
+  on a one-shot connection (`BEGIN`/`COMMIT`/`ROLLBACK`), so a batch that fails
+  writes none of its rows. The `BLOB:...:base64` format from `read_rows`
+  round-trips through `bind_pg_value`'s `decode_blob_wire_format`, so a PG→PG
+  copy preserves every value. The host gates the Transfer feature on the
+  `table_copy` capability (companion to the tabularis host change,
+  tabularis#1625). Arrays, ranges, and composites of temporals stay lossy in
+  this PR (documented limitation; the copy acceptance criteria are scalar
+  columns).
 - `execute_read_only_query` and the `read_only_queries` capability (#202):
   protected read-only queries. Each call runs as `BEGIN READ ONLY`, the query,
   `ROLLBACK`, so PostgreSQL itself refuses `INSERT`, `UPDATE`, `DELETE`, DDL and
