@@ -1176,11 +1176,20 @@ impl<'a> FromSql<'a> for PgNumeric {
 
         // Integer part: iterate d = 0..=weight, reading digit d from the
         // array when in range, else 0. The first group suppresses leading
-        // zeros; if weight < 0 a single '0' is emitted.
-        let mut d: i32 = 0;
-        if weight < 0 {
+        // zeros; if weight < 0 a single '0' is emitted and `d` is set to
+        // `weight + 1` so the fractional loop starts there — reading leading
+        // zero groups (d < 0 → digit 0) before reaching `digits[0]`. This
+        // matches PostgreSQL's `get_str_from_var`, which sets `d = weight + 1`
+        // in the weight < 0 case. Without this, `0.00001234` (weight=-2,
+        // digits=[1234], dscale=8) would decode as `0.12340000` — silent data
+        // corruption on any value below 0.0001.
+        let mut d: i32 = if weight < 0 {
             out.push('0');
+            weight as i32 + 1
         } else {
+            0
+        };
+        if weight >= 0 {
             while d <= weight as i32 {
                 let dig = if (d as usize) < digits.len() {
                     digits[d as usize]

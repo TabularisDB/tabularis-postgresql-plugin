@@ -232,12 +232,38 @@ fn pg_numeric_zero_with_dscale_emits_trailing_zeros() {
 #[test]
 fn pg_numeric_small_fractional_value() {
     // 0.1234567890: weight=-1, dscale=10, digits=[1234,5678,9000] (ndigits=3).
-    // weight<0 → integer "0", then 10 fractional digits: groups 1234 (4) +
-    // 5678 (4) + 9000 (truncated to 2 → "90"), giving "0.1234567890". The
-    // third group 9000 emits "9000" but dscale caps the output at 10 digits.
+    // weight<0 → integer "0", d starts at weight+1 = 0, then 10 fractional
+    // digits: groups 1234 (4) + 5678 (4) + 9000 (truncated to 2 → "90"), giving
+    // "0.1234567890". The third group 9000 emits "9000" but dscale caps output
+    // at 10 digits.
     let bytes = numeric_wire_bytes(3, -1, 0x0000, 10, &[1234, 5678, 9000]);
     let n = PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap();
     assert_eq!(n.0, "0.1234567890");
+}
+
+/// Regression for the weight < -1 data-corruption bug: when weight is more
+/// negative than -1, the fractional loop must read leading zero groups (d < 0
+/// → digit 0) before reaching digits[0]. Without setting `d = weight + 1` in
+/// the weight<0 branch, `d` stayed 0 and `digits[0]` was read as the first
+/// fractional group — turning `0.00001234` into `0.12340000`. Any value below
+/// 0.0001 hit this (found by kilo code bot review of PR #216).
+#[test]
+fn pg_numeric_weight_below_minus_one_reads_leading_zero_groups() {
+    // 0.00001234: weight=-2 (10000^-2 = 10^-8), digits=[1234], dscale=8.
+    // d starts at weight+1 = -1: group d=-1 → 0 ("0000"), group d=0 → 1234
+    // ("1234") → 8 fractional digits "00001234" → "0.00001234".
+    let bytes = numeric_wire_bytes(1, -2, 0x0000, 8, &[1234]);
+    let n = PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap();
+    assert_eq!(n.0, "0.00001234");
+}
+
+/// A value with weight=-3 and multiple leading zero groups: 0.000000001234
+/// (weight=-3, digits=[1234], dscale=12). Three leading zero groups then 1234.
+#[test]
+fn pg_numeric_weight_minus_three_emits_three_leading_zero_groups() {
+    let bytes = numeric_wire_bytes(1, -3, 0x0000, 12, &[1234]);
+    let n = PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap();
+    assert_eq!(n.0, "0.000000001234");
 }
 
 #[test]

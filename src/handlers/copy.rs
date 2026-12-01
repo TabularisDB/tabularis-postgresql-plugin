@@ -177,10 +177,15 @@ async fn run_one_shot(
 ///
 /// A cursor is linear in the table size (one scan, no `OFFSET` re-read) and
 /// gives one stable row order — unlike the `LIMIT/OFFSET` paging the one-shot
-/// path uses (#214 item 4). It also fixes the empty-page column gap for the
-/// session path: a `FETCH` that returns zero rows still carries the declared
-/// statement's `RowDescription`, so `columns` is populated even for an empty
-/// source table (#214 item 2's second option, incidentally, here only).
+/// path uses (#214 item 4).
+///
+/// Note: an empty source table still reports `columns: []` here. `query_typed`
+/// returns only `Vec<Row>`; a zero-row `FETCH` has no rows to read column
+/// metadata from, so the cursor path does NOT fix the empty-page column gap
+/// (despite `DECLARE` exposing a `RowDescription` at the protocol level —
+/// tokio-postgres does not surface it on a zero-row `query_typed`). The host
+/// falls back to `get_columns` (which now carries `type`/`oid` too) for an
+/// empty source, as it does for the one-shot path.
 async fn run_snapshot(
     conn_params: &ConnectionParams,
     query: &str,
@@ -291,8 +296,10 @@ fn cursor_name(session_id: &str) -> String {
 /// is `rows.len() == page_size` (a full page may have more behind it; a short
 /// page means the cursor is exhausted) — NOT the `+1` row probe the
 /// `LIMIT/OFFSET` path uses, which would consume and lose the extra row here.
-/// A `FETCH` that returns zero rows still carries the cursor's column
-/// metadata, so `columns` is populated for an empty source.
+/// An empty source (or an exhausted cursor's final zero-row `FETCH`) reports
+/// `columns: []`: `query_typed` returns `Vec<Row>`, and with no rows there is
+/// no `rows[0].columns()` to read metadata from. The host falls back to
+/// `get_columns` for column metadata on an empty source.
 async fn fetch_cursor(
     pg_client: &PgClient,
     cursor: &str,
@@ -305,15 +312,11 @@ async fn fetch_cursor(
         .await
         .map_err(|e| format!("read_rows: FETCH failed: {}", client::format_pg_error(&e)))?;
 
-    // Column metadata from the row set — present even when the FETCH returns
-    // no rows, because the cursor's RowDescription carries it (fixes the
-    // empty-page gap on the session path).
+    // Column metadata from the first row when rows exist; an empty FETCH has no
+    // rows to read columns from (tokio-postgres does not surface the DECLARE's
+    // RowDescription on a zero-row `query_typed`), so `columns` is `[]` and the
+    // host falls back to `get_columns`.
     let columns: Vec<Value> = if rows.is_empty() {
-        // A zero-row FETCH still has column metadata on `rows[0].columns()`
-        // when at least one row was returned; for a truly empty FETCH there are
-        // no rows to read columns from. The cursor's first page, if the table
-        // is empty, returns zero rows and zero columns here — the host falls
-        // back to `get_columns` (which now also carries `type`/`oid`).
         Vec::new()
     } else {
         rows[0]
