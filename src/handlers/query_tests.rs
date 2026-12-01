@@ -147,6 +147,37 @@ fn supports_trailing_limit_clause_does_not_silently_disable_cte_pagination() {
 }
 
 #[test]
+fn only_read_only_ctes_support_sql_pagination() {
+    for sql in [
+        "WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n<3) TABLE seq",
+        r#"WITH "update" AS NOT MATERIALIZED (SELECT $q$), UPDATE ($q$), b AS (TABLE "update") SELECT * FROM b"#,
+        "WITH a AS (WITH b AS (SELECT ((1))) TABLE b) /* /*nested*/ ) */ VALUES ('DELETE')",
+        "WITH a AS (SELECT 1) -- INSERT\n SELECT * FROM a;",
+        "/* outer /* inner */ SELECT */ WITH a$b AS ((SELECT 1)) TABLE a$b",
+        r"WITH a AS (SELECT E'can\'t ) DELETE') TABLE a",
+    ] {
+        assert!(supports_trailing_limit_clause(sql), "{sql}");
+    }
+    for sql in [
+        "WITH a AS (VALUES (1)) INSERT INTO t SELECT * FROM a ON CONFLICT DO NOTHING RETURNING id",
+        "WITH a AS (VALUES (1)), b AS (UPDATE t SET n=n+1 RETURNING n) TABLE b",
+        "WITH a AS (DELETE FROM t RETURNING id) SELECT * FROM a",
+        "WITH a AS (SELECT 1) MERGE INTO t USING a ON false WHEN NOT MATCHED THEN DO NOTHING",
+        "WITH a AS (SELECT 1) SELECT * INTO new_table FROM a",
+        "WITH a AS (SELECT (1) SELECT * FROM a",
+        "WITH a AS (unknown command) SELECT * FROM a",
+        "WITH RECURSIVE a(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM a WHERE n<3) SEARCH DEPTH FIRST BY n SET ord TABLE a",
+        "WITH a AS (SELECT 1) SELECT 'unterminated",
+        r"WITH a AS (SELECT 'ambiguous\') TABLE a",
+        "WITH a AS (SELECT 1) TABLE a /* unterminated",
+        "WITH a AS (WITH b AS (DELETE FROM t RETURNING id) TABLE b) SELECT * FROM a",
+        "WITH a AS (SELECT 1) TABLE a; DELETE FROM t",
+    ] {
+        assert!(!supports_trailing_limit_clause(sql), "{sql}");
+    }
+}
+
+#[test]
 fn raw_explain_output_matches_the_host_adapters_raw_shape() {
     // #89: the host's plugin adapter (tabularis plugins/driver.rs) only
     // classifies a response as ExplainQueryOutput::Raw when it finds

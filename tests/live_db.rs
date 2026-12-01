@@ -207,6 +207,65 @@ impl Drop for Plugin {
 }
 
 #[test]
+fn cte_pagination_preserves_writes_and_pages_reads() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let mut run = |query: &str, page: u32| {
+        let reply = plugin.call_ok(
+            "execute_query",
+            json!({"params": params, "session_id": "cte-pages", "query": query, "limit": 1, "page": page}),
+        );
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["result"].clone()
+    };
+    run("BEGIN", 1);
+    run(
+        "CREATE TEMP TABLE cte_items (id int PRIMARY KEY, hits int DEFAULT 0)",
+        1,
+    );
+    let inserted = run(
+        "WITH src(id) AS (VALUES (1), (2)) INSERT INTO cte_items (id) SELECT id FROM src
+         ON CONFLICT DO NOTHING RETURNING id",
+        1,
+    );
+    assert_eq!(inserted["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(inserted["truncated"], true);
+    assert_eq!(inserted.get("pagination"), Some(&Value::Null));
+
+    for sql in [
+        "WITH src AS (TABLE cte_items) SELECT id FROM src ORDER BY id",
+        "WITH src AS (SELECT id AS into FROM cte_items) SELECT src.into FROM src ORDER BY src.into",
+        r#"WITH U&"s\0072c"(u&"i!0064" UESCAPE '!') AS (SELECT id FROM cte_items) SELECT id FROM src ORDER BY id"#,
+    ] {
+        let second = run(sql, 2);
+        assert_eq!(second["rows"], json!([[2]]), "{sql}");
+        assert_eq!(second["pagination"]["page"], 2);
+    }
+
+    let copied = run(
+        "WITH src AS (TABLE cte_items) SELECT id AS into INTO TEMP cte_copy FROM src",
+        1,
+    );
+    assert_eq!(copied.get("pagination"), Some(&Value::Null));
+    assert_eq!(
+        run("SELECT count(*) FROM cte_copy", 1)["rows"],
+        json!([[2]])
+    );
+
+    let changed = run(
+        "WITH changed AS (UPDATE cte_items SET hits = hits + 1 RETURNING id)
+         SELECT id FROM changed ORDER BY id",
+        1,
+    );
+    assert_eq!(changed["rows"], json!([[1]]));
+    assert_eq!(changed["truncated"], true);
+    assert_eq!(changed.get("pagination"), Some(&Value::Null));
+    let stored = run("SELECT count(*), min(hits), max(hits) FROM cte_items", 1);
+    assert_eq!(stored["rows"], json!([[2, 1, 1]]));
+    run("ROLLBACK", 1);
+}
+
+#[test]
 fn test_connection_succeeds_against_live_database() {
     let mut plugin = Plugin::spawn();
     plugin.call_ok("test_connection", json!({ "params": conn_params() }));

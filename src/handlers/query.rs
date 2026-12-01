@@ -1316,7 +1316,7 @@ pub(crate) async fn exec_query_on_client(
     // SELECT/WITH/VALUES/TABLE/EXPLAIN, don't accept that clause). Statements
     // that don't get real SQL pagination still respect `limit` by capping
     // rows client-side below (`manual_limit`).
-    let is_paginated = supports_trailing_limit_clause(query) && limit.is_some();
+    let is_paginated = limit.is_some() && supports_trailing_limit_clause(query);
     let (final_query, page_size) = if is_paginated {
         let lim = limit.unwrap();
         (
@@ -1885,11 +1885,24 @@ fn strip_leading_sql_comments(query: &str) -> &str {
                 Some(pos) => s = &s[pos + 1..],
                 None => return "",
             }
-        } else if s.starts_with("/*") {
-            match s.find("*/") {
-                Some(pos) => s = &s[pos + 2..],
-                None => return "",
+        } else if let Some(mut comment) = s.strip_prefix("/*") {
+            let mut depth = 1;
+            while depth > 0 {
+                let Some(pos) = comment.find(['/', '*']) else {
+                    return "";
+                };
+                comment = &comment[pos..];
+                if let Some(rest) = comment.strip_prefix("*/") {
+                    depth -= 1;
+                    comment = rest;
+                } else if let Some(rest) = comment.strip_prefix("/*") {
+                    depth += 1;
+                    comment = rest;
+                } else {
+                    comment = &comment[1..];
+                }
             }
+            s = comment;
         } else {
             break;
         }
@@ -1997,26 +2010,12 @@ pub fn sets_session_local_state(query: &str) -> bool {
 
 /// Check if a result-set-bearing statement's syntax actually accepts a
 /// trailing `LIMIT`/`OFFSET` clause — narrower than `returns_result_set`.
-/// Verified directly against a live PostgreSQL instance (`SELECT`, `WITH`,
-/// `VALUES`, `TABLE`, `EXPLAIN` all accept a trailing `LIMIT`; `SHOW` and
-/// `CALL` reject it with "syntax error at or near LIMIT"). Only statements
-/// that pass this should be routed through
-/// `pagination::build_paginated_query` (#70 — `SHOW search_path` with a
-/// `limit` param produced that exact syntax error because pagination was
-/// being applied to every result-set-bearing statement, not just the ones
-/// whose grammar supports it).
-///
-/// This deliberately does NOT match the builtin driver's narrower
-/// `is_select_query` (literal `SELECT` prefix only): that function also
-/// routes `WITH`/`VALUES`/`TABLE`/`EXPLAIN` through client-side capping
-/// instead of SQL pagination, which silently breaks page 2+ for a paginated
-/// CTE even though `WITH ... SELECT ... LIMIT n OFFSET m` is valid syntax.
-/// Copying that classification 1:1 would trade a real syntax-error bug for
-/// a real (if quieter) pagination-correctness bug — not a net parity win.
+/// Data-modifying CTEs also skip SQL pagination: fetching another page
+/// would repeat their writes even when the outer SELECT accepts LIMIT.
 fn supports_trailing_limit_clause(query: &str) -> bool {
     let upper = strip_leading_sql_comments(query).to_uppercase();
     upper.starts_with("SELECT")
-        || upper.starts_with("WITH")
+        || (upper.starts_with("WITH") && crate::utils::pagination::can_page_cte(query))
         || upper.starts_with("VALUES")
         || upper.starts_with("TABLE")
         || upper.starts_with("EXPLAIN")

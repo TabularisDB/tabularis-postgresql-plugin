@@ -1,7 +1,32 @@
 //! Unit tests for `pagination.rs`. Sibling test file per repo convention
 //! (`.rules/rust.md` #4/#5) — loaded via `#[cfg(test)] mod pagination_tests;`.
 
-use crate::utils::pagination::{build_paginated_query, limit_offset};
+use crate::utils::pagination::{build_paginated_query, can_page_cte, limit_offset};
+
+#[test]
+fn cte_pagination_distinguishes_into_labels_from_select_into() {
+    assert!(can_page_cte(
+        "WITH q AS (SELECT 1 AS /* label */ into) SELECT q.into FROM q"
+    ));
+    for sql in [
+        "WITH q AS (SELECT 1) SELECT 1 AS into INTO TEMP t",
+        "WITH q AS (SELECT 1 AS as) SELECT q.as INTO TEMP t FROM q",
+        "WITH q AS (SELECT 1) SELECT 1 AS as INTO TEMP t",
+        "WITH q AS (SELECT 1) SELECT 1. INTO TEMP t",
+    ] {
+        assert!(!can_page_cte(sql), "{sql}");
+    }
+}
+
+#[test]
+fn cte_pagination_reads_unicode_delimited_names() {
+    assert!(can_page_cte(
+        r#"WITH U&"s\0072c"(u&"i!0064" UESCAPE '!') AS (VALUES (1)) TABLE src"#
+    ));
+    assert!(!can_page_cte(
+        r#"WITH U&"s\0072c" AS (DELETE FROM t RETURNING id) TABLE src"#
+    ));
+}
 
 #[test]
 fn limit_offset_computes_zero_based_offset_from_one_indexed_page() {
