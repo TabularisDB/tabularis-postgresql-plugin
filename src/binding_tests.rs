@@ -85,6 +85,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!({"a": 1}), 1, &options).unwrap();
         assert_eq!(bound.sql, "$1");
@@ -103,6 +104,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!("{\"a\":1}"), 1, &options).unwrap();
         assert_eq!(bound.sql, "CAST($1 AS jsonb)");
@@ -118,6 +120,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!("\"hello\""), 1, &options).unwrap();
         assert_eq!(bound.sql, "CAST($1 AS json)");
@@ -132,6 +135,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: true,
             hstore_oid: None,
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!("__USE_DEFAULT__"), 1, &options).unwrap();
         assert_eq!(bound.sql, "DEFAULT");
@@ -145,6 +149,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!("__USE_DEFAULT__"), 1, &options).unwrap();
         // Falls through to the plain TEXT fallback, not treated as DEFAULT.
@@ -171,6 +176,7 @@ mod bind_pg_value_tests {
             enum_type: Some("\"test_schema\".\"mood\""),
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!("sad"), 1, &options).unwrap();
         assert_eq!(bound.sql, "CAST($1 AS \"test_schema\".\"mood\")");
@@ -187,6 +193,7 @@ mod bind_pg_value_tests {
             enum_type: Some("\"public\".\"status\""),
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let bound =
             bind_pg_value(json!("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"), 1, &options).unwrap();
@@ -200,6 +207,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         for truthy in ["true", "t", "yes", "y", "on", "1", "TRUE"] {
             let bound = bind_pg_value(json!(truthy), 1, &options).unwrap();
@@ -214,6 +222,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let err = bind_pg_value(json!("maybe"), 1, &options).unwrap_err();
         assert!(err.contains("boolean"));
@@ -226,6 +235,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!("42"), 1, &options).unwrap();
         assert_eq!(bound.sql, "CAST($1 AS bigint)");
@@ -238,6 +248,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let err = bind_pg_value(json!("not-a-number"), 1, &options).unwrap_err();
         assert!(err.contains("integer"));
@@ -250,6 +261,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!("12345.67"), 1, &options).unwrap();
         assert_eq!(bound.sql, "CAST($1 AS numeric)");
@@ -266,6 +278,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let wide = "12345678901234567890123456789012345678.1234567890";
         let bound = bind_pg_value(json!(wide), 1, &options).unwrap();
@@ -284,6 +297,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!("NaN"), 1, &options).unwrap();
         assert_eq!(bound.sql, "CAST($1 AS numeric)");
@@ -299,6 +313,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let bound =
             bind_pg_value(json!("99999999999999999999999999999999999999"), 1, &options).unwrap();
@@ -317,6 +332,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         assert!(bind_pg_value(json!("abc"), 1, &options).is_err());
         assert!(bind_pg_value(json!("1.2.3"), 1, &options).is_err());
@@ -332,6 +348,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         // Exponent form.
         assert!(bind_pg_value(json!("1e10"), 1, &options).is_ok());
@@ -349,6 +366,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!("2026-01-15 14:30:00"), 1, &options).unwrap();
         assert_eq!(bound.sql, "CAST($1 AS timestamp)");
@@ -361,6 +379,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!("2026-01-15 14:30:00+00"), 1, &options).unwrap();
         assert_eq!(bound.sql, "CAST($1 AS timestamptz)");
@@ -407,6 +426,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: Some(16_500),
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!({"key": "value", "other": "thing"}), 1, &options).unwrap();
 
@@ -423,6 +443,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: Some(16_500),
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!({"key": null}), 1, &options).unwrap();
 
@@ -437,6 +458,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: Some(16_500),
+            char_max_len: None,
         };
         let bound = bind_pg_value(Value::Null, 1, &options).unwrap();
 
@@ -453,6 +475,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: Some(16_500),
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!("{\"key\": \"value\"}"), 1, &options).unwrap();
 
@@ -467,6 +490,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: Some(16_500),
+            char_max_len: None,
         };
         let err = bind_pg_value(json!({"key": 42}), 1, &options).unwrap_err();
 
@@ -481,6 +505,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: Some(16_500),
+            char_max_len: None,
         };
         let err = bind_pg_value(json!(42), 1, &options).unwrap_err();
 
@@ -494,6 +519,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let err = bind_pg_value(json!({"key": "value"}), 1, &options).unwrap_err();
 
@@ -507,6 +533,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!("[1,2,3]"), 1, &options).unwrap();
 
@@ -521,6 +548,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!("[1,2,3]"), 1, &options).unwrap();
 
@@ -534,6 +562,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let bound = bind_pg_value(json!("{1:1,3:2}/5"), 1, &options).unwrap();
 
@@ -547,6 +576,7 @@ mod bind_pg_value_tests {
             enum_type: None,
             allow_default: false,
             hstore_oid: None,
+            char_max_len: None,
         };
         let err = bind_pg_value(json!("'; DROP TABLE users; --"), 1, &options).unwrap_err();
 
@@ -852,6 +882,166 @@ mod bind_pg_value_tests {
         let err = bind_pg_value(json!("secret_value"), 1, &options).unwrap_err();
         assert!(!err.contains("secret_value"));
         assert!(err.contains("float"));
+    }
+
+    // -- #222: Value::Array wrapped in CAST for known array column types --
+
+    #[test]
+    fn array_value_wraps_in_cast_when_column_type_is_timestamptz_array() {
+        let options = BindOptions {
+            column_type: Some("_timestamptz"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(
+            json!(["2026-01-15 14:30:00+00", "2026-01-16 08:00:00+00"]),
+            1,
+            &options,
+        )
+        .unwrap();
+        assert_eq!(
+            bound.sql,
+            "CAST(ARRAY['2026-01-15 14:30:00+00', '2026-01-16 08:00:00+00'] AS timestamptz[])"
+        );
+        assert!(bound.param.is_none());
+    }
+
+    #[test]
+    fn array_value_wraps_in_cast_when_column_type_is_uuid_array() {
+        let options = BindOptions {
+            column_type: Some("_uuid"),
+            ..Default::default()
+        };
+        let bound =
+            bind_pg_value(json!(["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"]), 1, &options).unwrap();
+        assert_eq!(
+            bound.sql,
+            "CAST(ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'] AS uuid[])"
+        );
+    }
+
+    #[test]
+    fn array_value_wraps_in_cast_when_column_type_is_numeric_array() {
+        let options = BindOptions {
+            column_type: Some("_numeric"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!([1, 2, 3]), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST(ARRAY[1, 2, 3] AS numeric[])");
+    }
+
+    #[test]
+    fn array_value_wraps_in_cast_when_column_type_is_int4_array() {
+        let options = BindOptions {
+            column_type: Some("_int4"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!([1, 2, 3]), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST(ARRAY[1, 2, 3] AS int4[])");
+    }
+
+    #[test]
+    fn array_value_wraps_in_cast_when_column_type_is_text_array() {
+        let options = BindOptions {
+            column_type: Some("_text"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!(["a", "b"]), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST(ARRAY['a', 'b'] AS text[])");
+    }
+
+    #[test]
+    fn array_value_no_cast_when_column_type_is_unknown() {
+        let bound = bind_pg_value(json!([1, 2, 3]), 1, &BindOptions::default()).unwrap();
+        assert_eq!(bound.sql, "ARRAY[1, 2, 3]");
+        assert!(bound.param.is_none());
+    }
+
+    #[test]
+    fn array_value_no_cast_when_column_type_is_not_an_array() {
+        let options = BindOptions {
+            column_type: Some("text"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!([1, 2, 3]), 1, &options).unwrap();
+        assert_eq!(bound.sql, "ARRAY[1, 2, 3]");
+    }
+
+    #[test]
+    fn empty_array_value_wraps_in_cast_when_column_type_is_known() {
+        let options = BindOptions {
+            column_type: Some("_timestamptz"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!([]), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST('{}' AS timestamptz[])");
+    }
+
+    #[test]
+    fn nested_array_value_wraps_in_cast_when_column_type_is_known() {
+        let options = BindOptions {
+            column_type: Some("_int4"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!([[1, 2], [3, 4]]), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST(ARRAY[ARRAY[1, 2], ARRAY[3, 4]] AS int4[])");
+    }
+
+    // -- #222: bit(n) CAST includes the length from char_max_len --
+
+    #[test]
+    fn bit_column_with_char_max_len_casts_with_length() {
+        let options = BindOptions {
+            column_type: Some("bit"),
+            char_max_len: Some(5),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!("10101"), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS bit(5))");
+        let (_, pg_type) = bound.param.unwrap();
+        assert_eq!(pg_type, tokio_postgres::types::Type::TEXT);
+    }
+
+    #[test]
+    fn varbit_column_with_char_max_len_casts_with_length() {
+        let options = BindOptions {
+            column_type: Some("varbit"),
+            char_max_len: Some(8),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!("10101"), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS varbit(8))");
+    }
+
+    #[test]
+    fn bit_column_without_char_max_len_falls_back_to_bare_cast() {
+        let options = BindOptions {
+            column_type: Some("bit"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!("1"), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS bit)");
+    }
+
+    #[test]
+    fn bit_column_with_zero_char_max_len_falls_back_to_bare_cast() {
+        let options = BindOptions {
+            column_type: Some("bit"),
+            char_max_len: Some(0),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!("1"), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS bit)");
+    }
+
+    #[test]
+    fn bit_varying_column_with_char_max_len_casts_with_length() {
+        let options = BindOptions {
+            column_type: Some("bit varying"),
+            char_max_len: Some(4),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!("1010"), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS varbit(4))");
     }
 }
 

@@ -22,6 +22,7 @@ use tokio_postgres::types::{ToSql, Type};
 
 use crate::binding::{bind_pg_value, BindOptions, TypedPgParam};
 use crate::client;
+use crate::client::ColumnTypeInfo;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -46,6 +47,32 @@ fn copy_session_queries() -> &'static Mutex<HashMap<String, String>> {
 /// when the host releases the session (#220 item 5).
 pub fn clear_copy_session_query(session_id: &str) {
     copy_session_queries().lock().unwrap().remove(session_id);
+}
+
+/// Strip a trailing `-- ...` line comment from a query string. The
+/// one-shot path's `build_paginated_query` uses a comment-aware lexer; the
+/// cursor path must too, or a trailing `-- comment` breaks DECLARE (#222).
+/// This handles only a trailing comment on the *last line* — `--` on an
+/// earlier line (e.g. an inline comment before a WHERE clause) is NOT
+/// stripped. The query comes from the host (trusted) and is a single SELECT.
+pub(crate) fn strip_trailing_line_comment(query: &str) -> &str {
+    // Find the start of the last line (after the last newline).
+    let last_line_start = query.rfind('\n').map(|p| p + 1).unwrap_or(0);
+    let last_line = &query[last_line_start..];
+
+    // Check if the last line starts with or contains `--` (outside strings).
+    if let Some(pos) = last_line.find("--") {
+        let before_last_line = &query[..last_line_start + pos];
+        // Count unescaped single quotes across the ENTIRE string before the `--`.
+        // Each `''` pair consumes 2 quote chars, so subtract 2× the pair count.
+        let single_quotes =
+            before_last_line.matches('\'').count() - 2 * before_last_line.matches("''").count();
+        if single_quotes.is_multiple_of(2) {
+            // Not inside a string — strip the comment.
+            return before_last_line.trim_end();
+        }
+    }
+    query
 }
 
 /// `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` — the snapshot the first
@@ -204,6 +231,13 @@ async fn run_one_shot(
     let result = fetch_lossless(&pg_client, final_query, page, page_size).await;
     // End the read-only transaction: COMMIT on success, ROLLBACK on failure.
     // Both end the transaction so the connection returns to the pool clean.
+    // `SET LOCAL` (e.g. search_path) is transaction-scoped and is reverted by
+    // COMMIT/ROLLBACK — no extra cleanup needed. We do NOT run `RESET ALL`
+    // here because it would also wipe the startup script's session-level GUCs
+    // and the `app.tabularis_base_search_path` snapshot GUC that prevents
+    // search_path accumulation (#51). A query that sets a *session-level* GUC
+    // via `set_config(..., false)` would leak, but that is the caller's
+    // responsibility — the host only sends `SELECT` on this path.
     let _ = pg_client
         .batch_execute(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
         .await;
@@ -321,7 +355,10 @@ async fn run_snapshot(
         // cursor path must too (#214 review finding, #220 item 7: trim
         // whitespace before the `;` so `"; "` and `"; -- comment"` don't
         // leave a stray token that breaks the DECLARE).
-        let trimmed_query = query.trim_end().trim_end_matches(';').trim_end();
+        let trimmed_query = strip_trailing_line_comment(query)
+            .trim_end()
+            .trim_end_matches(';')
+            .trim_end();
         // Record the query for this session so a later `read_rows` with a
         // different query is rejected instead of silently returning the old
         // cursor's rows (#220 item 5).
@@ -753,7 +790,7 @@ async fn exec_insert_batch(
     let mut hstore_oids: std::collections::HashMap<String, Option<u32>> =
         std::collections::HashMap::new();
     for col in &columns {
-        if column_types.get(col).map(String::as_str) == Some("hstore") {
+        if column_types.get(col).map(|i| i.type_name.as_str()) == Some("hstore") {
             let oid = client::get_hstore_oid_for_column(conn_params, schema, table, col)
                 .await
                 .unwrap_or(None);
@@ -808,7 +845,7 @@ async fn exec_insert_batch(
 /// `insert_record` path re-queries per insert; a batch amortizes this).
 struct ResolvedTypes {
     columns: Vec<String>,
-    column_types: std::collections::HashMap<String, String>,
+    column_types: std::collections::HashMap<String, ColumnTypeInfo>,
     enum_types: std::collections::HashMap<String, String>,
     hstore_oids: std::collections::HashMap<String, Option<u32>>,
 }
@@ -875,13 +912,15 @@ async fn build_and_execute_chunks(
                     .get(col)
                     .ok_or_else(|| format!("insert_records: row is missing column '{col}'"))?
                     .clone();
-                let column_type = types.column_types.get(col).map(String::as_str);
+                let column_type = types.column_types.get(col).map(|i| i.type_name.as_str());
                 let hstore_oid = types.hstore_oids.get(col).copied().unwrap_or(None);
+                let char_max_len = types.column_types.get(col).and_then(|i| i.char_max_len);
                 let options = BindOptions {
                     column_type,
                     enum_type: types.enum_types.get(col).map(String::as_str),
                     allow_default: false,
                     hstore_oid,
+                    char_max_len,
                 };
                 let bound = bind_pg_value(val, placeholder_idx, &options)?;
                 fragments.push(bound.sql);
