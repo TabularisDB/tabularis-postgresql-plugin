@@ -98,6 +98,11 @@ fn array_cast_type(element_cast: &str) -> Option<&'static str> {
         "bit" => Some("bit[]"),
         "varbit" => Some("varbit[]"),
         "tsvector" => Some("tsvector[]"),
+        "tsquery" => Some("tsquery[]"),
+        "refcursor" => Some("refcursor[]"),
+        "pg_lsn" => Some("pg_lsn[]"),
+        "jsonpath" => Some("jsonpath[]"),
+        "money" => Some("money[]"),
         "point" => Some("point[]"),
         "path" => Some("path[]"),
         "lseg" => Some("lseg[]"),
@@ -126,6 +131,11 @@ fn scalar_type_needing_explicit_cast(base_type: &str) -> Option<&'static str> {
         "BIT" => Some("bit"),
         "VARBIT" | "BIT VARYING" => Some("varbit"),
         "TSVECTOR" => Some("tsvector"),
+        "TSQUERY" => Some("tsquery"),
+        "REFCURSOR" => Some("refcursor"),
+        "PG_LSN" => Some("pg_lsn"),
+        "JSONPATH" => Some("jsonpath"),
+        "MONEY" => Some("money"),
         "POINT" => Some("point"),
         "PATH" => Some("path"),
         "LSEG" => Some("lseg"),
@@ -221,10 +231,10 @@ fn bind_pg_hstore(
         Value::String(s) => match serde_json::from_str::<Value>(&s) {
             Ok(Value::Object(map)) => map,
             _ => {
-                return Err(format!(
-                    "hstore column requires a JSON object value, got a string that is not valid JSON: {:?}",
-                    s
-                ));
+                return Err(
+                    "hstore column requires a JSON object value, got a string that is not valid JSON"
+                        .to_string(),
+                );
             }
         },
         other => {
@@ -263,10 +273,10 @@ fn hstore_map_from_json_object(
         let val = match v {
             Value::String(s) => Some(s),
             Value::Null => None,
-            other => {
+            _ => {
                 return Err(format!(
-                    "hstore value for key '{}' must be a string or null, got {:?}",
-                    k, other
+                    "hstore value for key '{}' must be a string or null",
+                    k
                 ));
             }
         };

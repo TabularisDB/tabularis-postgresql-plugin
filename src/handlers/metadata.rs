@@ -919,65 +919,12 @@ pub async fn get_materialized_view_columns(id: Value, params: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("public");
 
-    // Materialized views are not exposed via information_schema.columns, so
-    // their columns must be read from the system catalog.
-    let query = r#"
-        SELECT
-            a.attname AS column_name,
-            format_type(a.atttypid, a.atttypmod) AS data_type,
-            CASE
-                WHEN t.typbasetype <> 0
-                    THEN (SELECT t2.typname FROM pg_type t2 WHERE t2.oid = t.typbasetype)
-                    ELSE t.typname
-            END AS type_name,
-            a.atttypid::oid AS oid,
-            a.attnotnull AS not_null
-        FROM pg_attribute a
-        JOIN pg_class c ON c.oid = a.attrelid
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        JOIN pg_type t ON t.oid = a.atttypid
-        WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'm'
-          AND a.attnum > 0 AND NOT a.attisdropped
-        ORDER BY a.attnum
-    "#;
-
-    match client::query_rows(&conn_params, query, &[&schema, &view_name]).await {
-        Ok(rows) => {
-            let columns: Vec<Value> = rows
-                .iter()
-                .map(|r| {
-                    let name: String = r.try_get("column_name").unwrap_or_default();
-                    let data_type: String = r.try_get("data_type").unwrap_or_default();
-                    let type_name: Option<String> = r.try_get("type_name").ok().flatten();
-                    let oid: Option<u32> = r.try_get("oid").ok().flatten();
-                    let not_null: bool = r.try_get("not_null").unwrap_or(false);
-                    let mut col = json!({
-                        "name": name,
-                        "data_type": data_type,
-                        "is_pk": false,
-                        "is_nullable": !not_null,
-                        "is_auto_increment": false,
-                    });
-                    // `type` uses `pg_type.typname` (the short internal name,
-                    // e.g. `numeric`, `int8`) matching `read_rows`'
-                    // `Type::name()` — NOT `data_type` (which is `format_type`
-                    // output, e.g. `numeric(38,10)`). One vocabulary across
-                    // tables/views/matviews (#214 item 2 + review finding).
-                    if let Some(tn) = type_name {
-                        col.as_object_mut()
-                            .unwrap()
-                            .insert("type".to_string(), json!(tn));
-                    }
-                    if let Some(oid) = oid {
-                        col.as_object_mut()
-                            .unwrap()
-                            .insert("oid".to_string(), json!(oid));
-                    }
-                    col
-                })
-                .collect();
-            ok_response(id, json!(columns))
-        }
+    // Delegate to fetch_materialized_view_columns so the standalone RPC
+    // returns the same column shape as get_columns (which routes matviews to
+    // the same function). Uses row_to_table_column with is_generated,
+    // datetime_precision, full_type, etc. (#220 item 6 + review finding).
+    match fetch_materialized_view_columns(&conn_params, schema, view_name).await {
+        Ok(columns) => ok_response(id, json!(columns)),
         Err(e) => error_response(id, -32603, &e),
     }
 }

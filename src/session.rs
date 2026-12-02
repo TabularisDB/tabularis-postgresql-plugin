@@ -147,17 +147,24 @@ pub async fn release(session_id: &str) {
 /// rather than waited for; its connection closes with the process.
 pub async fn release_all() {
     let mut clients: Vec<Client> = Vec::new();
+    let mut session_ids: Vec<String> = Vec::new();
     // A busy slot stays in the map, so the run holding it can still pin into a tracked slot.
     sessions()
         .lock()
         .await
-        .retain(|_, slot| match slot.try_lock() {
+        .retain(|key, slot| match slot.try_lock() {
             Ok(mut guard) => {
                 clients.extend(guard.take());
+                session_ids.push(key.clone());
                 false
             }
             Err(_) => true,
         });
+
+    // Clear the copy-session query tracker for each released session (#220 item 5).
+    for sid in &session_ids {
+        crate::handlers::copy::clear_copy_session_query(sid);
+    }
 
     if clients.is_empty() {
         return;

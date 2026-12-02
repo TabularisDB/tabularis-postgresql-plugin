@@ -192,16 +192,18 @@ fn extract_simple_kind(col_type: &Type, row: &Row, index: usize) -> JsonValue {
 
 /// Lossless extraction for the table-copy read path (`read_rows`). Parallel to
 /// [`extract_value`], but the display-lossy scalar types use full-precision
-/// decoders: TIME/TIMESTAMP keep fractional seconds, TIMESTAMPTZ keeps the
-/// `+00:00` offset, BYTEA is base64-encoded in full (not the 10 KB preview),
-/// and NUMERIC is decoded from its base-10000 wire bytes via [`PgNumeric`]
+/// decoders: FLOAT4/FLOAT8 return NaN/Infinity as text strings (not `null`),
+/// DATE/TIMESTAMP/TIMESTAMPTZ return infinity sentinels as text (not `null`),
+/// TIME accepts 24:00:00, TIME/TIMESTAMP keep fractional seconds, TIMESTAMPTZ
+/// keeps the `+00:00` offset, BYTEA is base64-encoded in full (not the 10 KB
+/// preview), NUMERIC is decoded from its base-10000 wire bytes via [`PgNumeric`]
 /// (the display path's `rust_decimal::Decimal` is 96-bit and cannot represent
-/// wide values or `NaN`). All other scalar types delegate to
-/// [`extract_simple_kind`] (already lossless: INT, FLOAT, JSON, UUID, BOOL,
-/// TEXT, enum, DATE, TIMETZ, INTERVAL, etc.). Arrays, ranges, composites, and
-/// multiranges delegate to [`extract_value`] — temporal values nested in those
-/// stay lossy in this PR (documented limitation; the copy acceptance criteria
-/// are all scalar columns).
+/// wide values or `NaN`), and MONEY is formatted as a decimal text string (not
+/// integer cents). All other scalar types delegate to [`extract_simple_kind`]
+/// (already lossless: INT, JSON, UUID, BOOL, TEXT, enum, TIMETZ, INTERVAL,
+/// etc.). Arrays, ranges, composites, and multiranges delegate to
+/// [`extract_value`] — temporal values nested in those stay lossy in this PR
+/// (documented limitation; the copy acceptance criteria are all scalar columns).
 pub fn extract_value_lossless(row: &Row, index: usize) -> JsonValue {
     let col_type = row.columns()[index].type_().clone();
 
@@ -213,9 +215,9 @@ pub fn extract_value_lossless(row: &Row, index: usize) -> JsonValue {
     }
 }
 
-/// The lossless `Kind::Simple` bucket: overrides the five display-lossy arms
-/// (TIME, TIMESTAMP, TIMESTAMPTZ, BYTEA, NUMERIC) and delegates the rest to
-/// [`extract_simple_kind`].
+/// The lossless `Kind::Simple` bucket: overrides nine display-lossy arms
+/// (FLOAT4, FLOAT8, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, BYTEA, NUMERIC, MONEY)
+/// and delegates the rest to [`extract_simple_kind`].
 fn extract_simple_kind_lossless(col_type: &Type, row: &Row, index: usize) -> JsonValue {
     match *col_type {
         // FLOAT4: `serde_json::Number::from_f64` rejects NaN/Infinity (JSON has
@@ -1124,11 +1126,15 @@ impl<'a> FromSql<'a> for EnumLabel {
     }
 }
 
-/// MONEY: total value in cents (or the smallest fractional unit of the
-/// database's locale). Wire format is identical to INT8 — a big-endian
-/// i64 — so decoding just reinterprets those bytes and reuses `i64_to_json`
-/// for the same JS-safe-integer stringification `INT8` gets. Matches
-/// `src-tauri/src/drivers/postgres/extract/advanced_types.rs::Money`.
+/// MONEY (display path): total value in cents (or the smallest fractional
+/// unit of the database's locale). Wire format is identical to INT8 — a
+/// big-endian i64 — so decoding just reinterprets those bytes and reuses
+/// `i64_to_json` for the same JS-safe-integer stringification `INT8` gets.
+/// Matches `src-tauri/src/drivers/postgres/extract/advanced_types.rs::Money`.
+///
+/// The lossless `read_rows` path uses [`PgMoneyText`] instead, which formats
+/// the cents as a decimal string (`"123.45"`) so the value round-trips
+/// through `insert_records` without a 100x scale error.
 pub(crate) struct Money(i64);
 
 impl<'a> FromSql<'a> for Money {

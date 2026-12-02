@@ -343,6 +343,13 @@ reviewed against. `read_rows` instead returns:
 - `timestamptz` with the `+00:00` UTC offset (the wire value is UTC)
 - `bytea` base64-encoded in full (not the 10 KB preview)
 - `numeric`, `int8`, `float8`, `bool`, `text`, `uuid`, `json`/`jsonb` exactly
+- `float4`/`float8` `NaN` and `±Infinity` as text strings (`"NaN"`,
+  `"Infinity"`, `"-Infinity"` — not `null`, which the display path returns)
+- `date`/`timestamp`/`timestamptz` `infinity`/`-infinity` as text strings (not
+  `null`)
+- `time '24:00:00'` as the text string `"24:00:00"` (not `null`)
+- `money` as a decimal text string (`"123.45"`, not the integer cents the
+  display path returns)
 - the PostgreSQL type name and OID per column, so the host can plan the
   conversion
 
