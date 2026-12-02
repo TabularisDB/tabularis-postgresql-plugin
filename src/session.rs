@@ -132,6 +132,33 @@ pub async fn sweep_idle() {
     }
 }
 
+/// End the transaction pinned to `session_id` with `statement` (`COMMIT` or
+/// `ROLLBACK`), after any run still in flight for it finishes, and release
+/// the connection. A session with nothing pinned has no transaction to end.
+///
+/// A connection whose `COMMIT` or `ROLLBACK` failed is closed rather than
+/// returned to the pool. PostgreSQL has ended the transaction anyway (a
+/// failed `COMMIT` rolls it back), so the session has none left either way.
+pub async fn end_transaction(session_id: &str, statement: &str) -> Result<(), String> {
+    let Some(client) = lock(session_id).await.take() else {
+        return Ok(());
+    };
+    match client.batch_execute(statement).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            drop(Client::take(client));
+            Err(crate::client::format_pg_error(&e))
+        }
+    }
+}
+
+/// Whether `session_id` holds a transaction. A connection is only pinned
+/// while its transaction is open, so this is the session's real state once
+/// any run in flight has finished.
+pub async fn in_transaction(session_id: &str) -> bool {
+    lock(session_id).await.0.is_some()
+}
+
 /// Roll back and release the connection pinned to `session_id`, if any,
 /// after any run still in flight for it finishes.
 pub async fn release(session_id: &str) {

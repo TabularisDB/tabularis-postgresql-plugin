@@ -49,6 +49,7 @@ both drivers against the same live database and compares every response.
   - [Whole-database operations](#whole-database-operations)
   - [SQL file import](#sql-file-import)
   - [Protected read-only queries](#protected-read-only-queries)
+  - [Manual commit](#manual-commit)
 - [Building from Source](#building-from-source)
 - [Development](#development)
 - [Changelog](#changelog)
@@ -194,11 +195,12 @@ instead of reconnecting.
 | `get_materialized_views` / `get_materialized_view_definition` / `refresh_materialized_view` | Materialized view lifecycle |
 | `get_routines` / `get_routine_parameters` / `get_routine_definition` | Function/procedure metadata |
 | `get_triggers` / `get_trigger_definition` / `create_trigger` / `drop_trigger` | Trigger lifecycle |
-| `execute_query` / `execute_query_batch` / `explain_query` | Query execution, multi-statement batches, and query plans. Both query methods accept an optional `session_id` that keeps the connection while an explicit transaction is open |
+| `execute_query` / `execute_query_batch` / `explain_query` | Query execution, multi-statement batches, and query plans. Both query methods accept an optional `session_id` that keeps the connection while an explicit transaction is open, and `manual_commit` for an editor tab in Manual commit (see [Manual commit](#manual-commit)) |
 | `execute_read_only_query` | Same request and response as `execute_query`, run in a transaction the database itself will not let write (see [Protected read-only queries](#protected-read-only-queries)) |
 | `read_rows` | Lossless, optionally-snapshot read for host-driven table-to-table copy (see [Table copy](#table-copy)). Returns full-precision values (`timestamp(6)` fractional seconds, `timestamptz` offset, full `bytea`) plus the PostgreSQL type name + OID per column. An optional `session_id` pins a `REPEATABLE READ READ ONLY` snapshot across pages; release with `release_session`. Gated by the `table_copy` capability |
 | `insert_records` | Batch typed insert for the table-copy write side (see [Table copy](#table-copy)). Reuses the type-aware binding cascade with column types discovered once per batch, in one transaction so a failed batch writes none of its rows. Gated by the `table_copy` capability |
 | `release_session` | Rolls back and releases the connection a session pinned for an open transaction |
+| `commit_session` / `rollback_session` / `get_session_state` | End a session's transaction, or report whether it holds one (see [Manual commit](#manual-commit)) |
 | `insert_record` / `update_record` / `delete_record` | Row-level CRUD with type-aware value binding |
 | `get_create_table_sql` / `get_add_column_sql` / `get_alter_column_sql` / `get_create_index_sql` / `get_create_foreign_key_sql` / `drop_index` / `drop_foreign_key` | DDL generation and execution |
 | `save_blob_to_file` / `fetch_blob_as_data_url` | BLOB (`bytea`) export and preview |
@@ -323,6 +325,31 @@ other statement runs on the shared pool, where `BEGIN` pins the backend for the
 call. A closed connection does not close the backend behind a pooler, so the call
 releases the session-level advisory locks and `PREPARE`d statements it created in
 the same message as its `ROLLBACK`.
+
+### Manual commit
+
+The plugin declares `manual_commit`, so a Tabularis editor tab can run in
+Manual commit: its statements stay in one transaction until the user clicks
+Commit or Rollback (tabularis#1745).
+
+- A request with `"manual_commit": true` and a `session_id` joins the session's
+  transaction. When none is open, the plugin sends `BEGIN` before the first
+  statement and keeps the connection pinned. A run whose first statement opens
+  the transaction itself (`BEGIN ISOLATION LEVEL SERIALIZABLE`) keeps its own.
+  The `search_path` is set before `BEGIN`, as a session setting.
+- `commit_session` and `rollback_session` (`{ "session_id": "..." }`) end the
+  pinned transaction, release the connection and return
+  `{ "in_transaction": false }`. A session with no transaction has nothing to
+  end. A connection whose `COMMIT` or `ROLLBACK` failed is closed instead of
+  going back to the pool.
+- `get_session_state` reports whether the session holds a transaction. A
+  connection is only pinned while its transaction is open, so this is the real
+  state.
+- A statement that fails inside the transaction rolls it back, as before, and
+  the response reports `in_transaction: false`.
+
+Requests without `manual_commit` behave as before, and a host that does not
+know the capability never sends it.
 
 ### Table copy
 

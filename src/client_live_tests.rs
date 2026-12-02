@@ -16,6 +16,9 @@
 //! longer carries the full `tokio_postgres::Error` `Debug` dump.
 
 use super::{connection_key, test_connection, POOLS};
+
+#[path = "manual_commit_live_tests.rs"]
+mod manual_commit;
 use crate::models::ConnectionParams;
 use tokio::sync::Mutex;
 

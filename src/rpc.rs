@@ -143,6 +143,10 @@ pub async fn handle_line(line: &str) -> Option<Value> {
         }
         "execute_query_batch" => handlers::query::execute_query_batch(id, &params).await,
         "release_session" => handlers::query::release_session(id, &params).await,
+        // Manual commit (`capabilities.manual_commit`).
+        "commit_session" => handlers::query::commit_session(id, &params).await,
+        "rollback_session" => handlers::query::rollback_session(id, &params).await,
+        "get_session_state" => handlers::query::get_session_state(id, &params).await,
         "explain_query" => handlers::query::explain_query(id, &params).await,
         // Lossless, optionally-snapshot read for host-driven table-to-table
         // copy (#207). Gated by the `table_copy` capability on the host side.
