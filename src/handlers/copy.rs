@@ -22,6 +22,9 @@ use tokio_postgres::types::{ToSql, Type};
 
 use crate::binding::{bind_pg_value, BindOptions, TypedPgParam};
 use crate::client;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use crate::extract::extract_value_lossless;
 use crate::handlers::query::{apply_search_path_local, returns_result_set};
 use crate::models::{inner_params, ConnectionParams};
@@ -29,6 +32,21 @@ use crate::session;
 use crate::utils::pagination::build_paginated_query;
 
 use deadpool_postgres::Object as PgClient;
+
+/// Tracks the query each active copy session DECLAREd its cursor for, so a
+/// second `read_rows` call with the same `session_id` but a *different*
+/// query is rejected instead of silently returning the old cursor's rows
+/// (#220 item 5). Cleared on `release_session`.
+fn copy_session_queries() -> &'static Mutex<HashMap<String, String>> {
+    static QUERIES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    QUERIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clear the stored query for a copy session. Called by `release_session`
+/// when the host releases the session (#220 item 5).
+pub fn clear_copy_session_query(session_id: &str) {
+    copy_session_queries().lock().unwrap().remove(session_id);
+}
 
 /// `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` — the snapshot the first
 /// page of a session-pinned copy opens. `READ ONLY` lets PostgreSQL apply the
@@ -198,8 +216,14 @@ async fn run_one_shot(
 /// pinned connection and `DECLARE`s a `SCROLL` server-side cursor from the
 /// host's `query`, then `FETCH FORWARD 1`s per row (bounded by a byte
 /// budget). Subsequent pages — and retried `page=1` calls — reuse the pinned
-/// connection and `FETCH FORWARD` from the same cursor. The cursor lives and dies with the pinned transaction,
-/// so `release_session` (ROLLBACK) drops it with no explicit `CLOSE`.
+/// connection and `FETCH FORWARD` from the same cursor. The cursor lives and
+/// dies with the pinned transaction, so `release_session` (ROLLBACK) drops it
+/// with no explicit `CLOSE`.
+///
+/// A subsequent call with the same `session_id` but a *different* `query` is
+/// rejected — the cursor is already open for the first query, and silently
+/// returning its rows with the old columns would be a data-correctness bug
+/// (#220 item 5).
 ///
 /// A cursor is linear in the table size (one scan, no `OFFSET` re-read) and
 /// gives one stable row order — unlike the `LIMIT/OFFSET` paging the one-shot
@@ -256,6 +280,27 @@ async fn run_snapshot(
     // FETCH instead of re-DECLAREing (which would error "cursor already exists"
     // and tear down the live snapshot) (#214 review finding).
     let needs_declare = pinned_was_none;
+    // If the cursor is already declared (not the first call), the query must
+    // match the one the cursor was declared for. A different query with the
+    // same session_id (without a `release_session` in between) would silently
+    // return the old cursor's rows with the old cursor's columns — reject it
+    // (#220 item 5).
+    if !needs_declare {
+        let mismatch = copy_session_queries()
+            .lock()
+            .unwrap()
+            .get(&session_id)
+            .is_some_and(|stored| stored != query);
+        if mismatch {
+            drop(cancel_guard);
+            cleanup_on_error(&pg_client, true).await;
+            return Err(format!(
+                "read_rows: query mismatch for session '{session_id}': \
+                 a cursor is already open for a different query; \
+                 call release_session first"
+            ));
+        }
+    }
     // `schema` (SET LOCAL search_path) must run before DECLARE so the query
     // resolves names under it. Skip on later pages — already in effect.
     if needs_declare {
@@ -270,10 +315,20 @@ async fn run_snapshot(
             }
         }
         let cursor = cursor_name(&session_id);
-        // Trim a trailing ';' so `DECLARE ... FOR (query;)` doesn't produce a
-        // dangling-`)` syntax error. `build_paginated_query` does this for the
-        // one-shot path; the cursor path must too (#214 review finding).
-        let trimmed_query = query.trim_end_matches(';');
+        // Trim a trailing ';' (and any whitespace before/after it) so
+        // `DECLARE ... FOR (query;)` doesn't produce a dangling-`)` syntax
+        // error. `build_paginated_query` does this for the one-shot path; the
+        // cursor path must too (#214 review finding, #220 item 7: trim
+        // whitespace before the `;` so `"; "` and `"; -- comment"` don't
+        // leave a stray token that breaks the DECLARE).
+        let trimmed_query = query.trim_end().trim_end_matches(';').trim_end();
+        // Record the query for this session so a later `read_rows` with a
+        // different query is rejected instead of silently returning the old
+        // cursor's rows (#220 item 5).
+        copy_session_queries()
+            .lock()
+            .unwrap()
+            .insert(session_id.clone(), query.to_string());
         // `SCROLL` (not `NO SCROLL`): the byte-budget row loop may `MOVE
         // BACKWARD` to rewind rows it fetched but didn't return (budget hit),
         // which requires a scrollable cursor. Verified cheap: a SCROLL cursor
@@ -341,11 +396,13 @@ fn cursor_name(session_id: &str) -> String {
 /// `page_size` rows. Rows are then accumulated one at a time, tracking the
 /// JSON-serialized byte size. When the byte budget is hit, the over-budget
 /// row and any rows after it (already consumed by the batch FETCH) are
-/// rewound with a single `MOVE BACKWARD {rewind_count + 1}` — also via
-/// `query_typed` (extended protocol). The `+ 1` compensates for the
-/// extended-protocol cursor position (the cursor sits *on* the last fetched
-/// row, not *after* it, so `MOVE BACKWARD N` moves N-1). The next page's
-/// `FETCH` re-fetches them with no data loss (#215).
+/// rewound with a single `MOVE BACKWARD {rewind_count}` — also via
+/// `query_typed` (extended protocol). The `+ 1` compensation for the
+/// extended-protocol cursor position (cursor sits *on* the last fetched
+/// row, not *after* it, when the FETCH runs past the cursor end) is applied
+/// only when `rows.len() < page_size`; on a full batch the cursor sits
+/// *after* the last row and `MOVE BACKWARD N` is exact (#215, #220 item 1).
+/// The next page's `FETCH` re-fetches them with no data loss.
 ///
 /// This hybrid approach keeps the common case (small rows, budget never hit)
 /// at 1 round-trip per page, while the budget-hit case (large `bytea`) costs
@@ -421,22 +478,25 @@ async fn fetch_cursor(
     }
 
     // If the budget was hit, rewind the rows we consumed but didn't return
-    // (the over-budget row and any rows after it in the batch). A single
-    // `MOVE BACKWARD {rewind_count + 1}` repositions the cursor *before* the
-    // over-budget row so the next page re-fetches it. The `+ 1` compensates
-    // for the extended-protocol cursor position: after `FETCH FORWARD N`
-    // via `query_typed`, the cursor sits *on* the last fetched row (not
-    // *after* it), so `MOVE BACKWARD N` moves only N-1 positions. Rewinding
-    // one extra lands before the over-budget row. Sent via `query_typed`
-    // (the extended protocol), same as the FETCH — both on one protocol
-    // avoids the desync that `batch_execute`'s `MOVE BACKWARD` caused
-    // (#215 review finding).
+    // (the over-budget row and any rows after it in the batch). The `+ 1`
+    // compensation is only applied when the FETCH ran past the cursor end
+    // (`rows.len() < page_size`): in the extended protocol the cursor then
+    // sits *on* the last fetched row, not *after* it, so `MOVE BACKWARD N`
+    // moves only N-1. On a full batch (`rows.len() == page_size`), the cursor
+    // sits *after* the last row and `MOVE BACKWARD N` is exact — no `+ 1`
+    // (#215, #220 item 1). Sent via `query_typed` (extended protocol), same
+    // as the FETCH.
     if budget_hit {
-        // `rewind_count` = rows consumed but not returned. `MOVE BACKWARD` via
-        // `query_typed` moves one fewer than the count (the cursor is positioned
-        // *on* the last fetched row, not *after* it, in the extended protocol),
-        // so rewind `rewind_count + 1` to land *before* the over-budget row.
-        let rewind_count = rows.len() - result_rows.len() + 1;
+        // `rewind_count` = rows consumed but not returned. The `+ 1`
+        // compensation is only needed when the FETCH ran past the cursor end
+        // (returned fewer than `page_size` rows): in the extended protocol
+        // the cursor then sits *on* the last fetched row, not *after* it, so
+        // `MOVE BACKWARD N` moves only N-1. When the FETCH returned a full
+        // batch (`rows.len() == page_size`), the cursor sits *after* the last
+        // row and `MOVE BACKWARD N` is exact — the `+ 1` would over-rewind by
+        // one, duplicating a row on the next page (#220 item 1).
+        let past_end = rows.len() < page_size as usize;
+        let rewind_count = rows.len() - result_rows.len() + if past_end { 1 } else { 0 };
         let move_back = format!("MOVE BACKWARD {rewind_count} FROM {cursor}");
         pg_client.query_typed(&move_back, &[]).await.map_err(|e| {
             format!(

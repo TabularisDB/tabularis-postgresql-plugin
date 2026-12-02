@@ -99,10 +99,41 @@ pub async fn get_columns(id: Value, params: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("public");
 
-    match fetch_table_columns(&conn_params, table, schema).await {
-        Ok(columns) => ok_response(id, json!(columns)),
-        Err(e) => error_response(id, -32603, &e),
+    let relkind = match check_relkind(&conn_params, table, schema).await {
+        Ok(rk) => rk,
+        Err(e) => return error_response(id, -32603, &e),
+    };
+
+    if relkind.as_deref() == Some("m") {
+        match fetch_materialized_view_columns(&conn_params, table, schema).await {
+            Ok(columns) => ok_response(id, json!(columns)),
+            Err(e) => error_response(id, -32603, &e),
+        }
+    } else {
+        match fetch_table_columns(&conn_params, table, schema).await {
+            Ok(columns) => ok_response(id, json!(columns)),
+            Err(e) => error_response(id, -32603, &e),
+        }
     }
+}
+
+async fn check_relkind(
+    conn_params: &ConnectionParams,
+    table: &str,
+    schema: &str,
+) -> Result<Option<String>, String> {
+    let rows = client::query_rows(
+        conn_params,
+        "SELECT pc.relkind::text AS relkind \
+         FROM pg_class pc \
+         JOIN pg_namespace n ON pc.relnamespace = n.oid \
+         WHERE n.nspname = $1 AND pc.relname = $2",
+        &[&schema, &table],
+    )
+    .await?;
+    Ok(rows
+        .first()
+        .and_then(|r| r.try_get::<_, String>("relkind").ok()))
 }
 
 /// Shared by `get_columns` and `get_table_ddl` — both need the same
@@ -119,7 +150,11 @@ async fn fetch_table_columns(
                 WHEN c.data_type = 'USER-DEFINED' THEN c.udt_name::text
                 ELSE c.data_type::text
             END AS data_type,
-            t.typname AS type_name,
+            CASE
+                WHEN t.typbasetype <> 0
+                    THEN (SELECT t2.typname FROM pg_type t2 WHERE t2.oid = t.typbasetype)
+                    ELSE t.typname
+            END AS type_name,
             a.atttypid::oid AS oid,
             c.is_nullable::text,
             c.column_default::text,
@@ -127,7 +162,10 @@ async fn fetch_table_columns(
             c.character_maximum_length,
             c.numeric_precision,
             c.numeric_scale,
+            c.datetime_precision,
             d.description::text AS comment,
+            a.attgenerated <> '' AS is_generated,
+            format_type(a.atttypid, a.atttypmod) AS full_type,
             (SELECT string_agg('''' || replace(e.enumlabel, '''', '''''') || '''', ',' ORDER BY e.enumsortorder)
              FROM pg_enum e
              JOIN pg_type t ON t.oid = e.enumtypid
@@ -159,6 +197,62 @@ async fn fetch_table_columns(
             AND d.objsubid = a.attnum
         WHERE c.table_schema = $1 AND c.table_name = $2
         ORDER BY c.ordinal_position
+    "#;
+
+    let rows = client::query_rows(conn_params, query, &[&schema, &table]).await?;
+    Ok(rows.iter().map(row_to_table_column).collect())
+}
+
+/// Fetch columns for a materialized view from `pg_attribute` (since
+/// `information_schema.columns` excludes matviews). Produces the same
+/// `row_to_table_column`-shaped output as `fetch_table_columns` so
+/// `get_columns` returns a uniform response shape regardless of relkind
+/// (#220 item 6).
+async fn fetch_materialized_view_columns(
+    conn_params: &ConnectionParams,
+    table: &str,
+    schema: &str,
+) -> Result<Vec<Value>, String> {
+    let query = r#"
+        SELECT
+            a.attname::text AS column_name,
+            format_type(a.atttypid, a.atttypmod) AS data_type,
+            CASE
+                WHEN t.typbasetype <> 0
+                    THEN (SELECT t2.typname FROM pg_type t2 WHERE t2.oid = t.typbasetype)
+                    ELSE t.typname
+            END AS type_name,
+            a.atttypid::oid AS oid,
+            CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
+            NULL::text AS column_default,
+            'NO'::text AS is_identity,
+            CASE
+                WHEN a.atttypid IN (
+                    SELECT oid FROM pg_type
+                    WHERE typname IN ('bpchar','varchar')
+                ) AND a.atttypmod > 4
+                THEN (a.atttypmod - 4)::integer
+                ELSE NULL::integer
+            END AS character_maximum_length,
+            NULL::integer AS numeric_precision,
+            NULL::integer AS numeric_scale,
+            NULL::integer AS datetime_precision,
+            d.description::text AS comment,
+            a.attgenerated <> '' AS is_generated,
+            format_type(a.atttypid, a.atttypmod) AS full_type,
+            NULL::text AS enum_values,
+            false AS is_pk
+        FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_type t ON t.oid = a.atttypid
+        LEFT JOIN pg_description d
+            ON d.objoid = c.oid
+            AND d.classoid = 'pg_class'::regclass
+            AND d.objsubid = a.attnum
+        WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'm'
+          AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY a.attnum
     "#;
 
     let rows = client::query_rows(conn_params, query, &[&schema, &table]).await?;
@@ -286,7 +380,13 @@ fn row_to_table_column(r: &tokio_postgres::Row) -> Value {
         .ok()
         .flatten();
     let numeric_scale: Option<i32> = r.try_get::<_, Option<i32>>("numeric_scale").ok().flatten();
+    let datetime_precision: Option<i32> = r
+        .try_get::<_, Option<i32>>("datetime_precision")
+        .ok()
+        .flatten();
     let is_pk: bool = r.try_get("is_pk").unwrap_or(false);
+    let is_generated: bool = r.try_get("is_generated").unwrap_or(false);
+    let full_type: Option<String> = r.try_get("full_type").ok().flatten();
     let comment: Option<String> = r.try_get("comment").ok().flatten();
 
     let data_type = match enum_values {
@@ -346,6 +446,21 @@ fn row_to_table_column(r: &tokio_postgres::Row) -> Value {
         col.as_object_mut()
             .unwrap()
             .insert("numeric_scale".to_string(), json!(s));
+    }
+    if let Some(dp) = datetime_precision {
+        col.as_object_mut()
+            .unwrap()
+            .insert("datetime_precision".to_string(), json!(dp));
+    }
+    if is_generated {
+        col.as_object_mut()
+            .unwrap()
+            .insert("is_generated".to_string(), json!(true));
+    }
+    if let Some(ft) = full_type {
+        col.as_object_mut()
+            .unwrap()
+            .insert("full_type".to_string(), json!(ft));
     }
     if let Some(c) = comment {
         col.as_object_mut()
@@ -636,7 +751,11 @@ pub async fn get_view_columns(id: Value, params: &Value) -> Value {
                 WHEN c.data_type = 'USER-DEFINED' THEN c.udt_name::text
                 ELSE c.data_type::text
             END AS data_type,
-            t.typname AS type_name,
+            CASE
+                WHEN t.typbasetype <> 0
+                    THEN (SELECT t2.typname FROM pg_type t2 WHERE t2.oid = t.typbasetype)
+                    ELSE t.typname
+            END AS type_name,
             a.atttypid::oid AS oid,
             c.is_nullable::text,
             c.column_default::text,
@@ -644,11 +763,14 @@ pub async fn get_view_columns(id: Value, params: &Value) -> Value {
             c.character_maximum_length,
             c.numeric_precision,
             c.numeric_scale,
+            c.datetime_precision,
             (SELECT string_agg('''' || replace(e.enumlabel, '''', '''''') || '''', ',' ORDER BY e.enumsortorder)
              FROM pg_enum e
              JOIN pg_type t ON t.oid = e.enumtypid
              JOIN pg_namespace tn ON tn.oid = t.typnamespace
              WHERE t.typname = c.udt_name AND tn.nspname = c.udt_schema) AS enum_values,
+            COALESCE(a.attgenerated <> '', false) AS is_generated,
+            CASE WHEN a.atttypid IS NOT NULL THEN format_type(a.atttypid, a.atttypmod) END AS full_type,
             EXISTS (
                 SELECT 1
                 FROM pg_constraint pk_con
@@ -797,61 +919,12 @@ pub async fn get_materialized_view_columns(id: Value, params: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("public");
 
-    // Materialized views are not exposed via information_schema.columns, so
-    // their columns must be read from the system catalog.
-    let query = r#"
-        SELECT
-            a.attname AS column_name,
-            format_type(a.atttypid, a.atttypmod) AS data_type,
-            t.typname AS type_name,
-            a.atttypid::oid AS oid,
-            a.attnotnull AS not_null
-        FROM pg_attribute a
-        JOIN pg_class c ON c.oid = a.attrelid
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        JOIN pg_type t ON t.oid = a.atttypid
-        WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'm'
-          AND a.attnum > 0 AND NOT a.attisdropped
-        ORDER BY a.attnum
-    "#;
-
-    match client::query_rows(&conn_params, query, &[&schema, &view_name]).await {
-        Ok(rows) => {
-            let columns: Vec<Value> = rows
-                .iter()
-                .map(|r| {
-                    let name: String = r.try_get("column_name").unwrap_or_default();
-                    let data_type: String = r.try_get("data_type").unwrap_or_default();
-                    let type_name: Option<String> = r.try_get("type_name").ok().flatten();
-                    let oid: Option<u32> = r.try_get("oid").ok().flatten();
-                    let not_null: bool = r.try_get("not_null").unwrap_or(false);
-                    let mut col = json!({
-                        "name": name,
-                        "data_type": data_type,
-                        "is_pk": false,
-                        "is_nullable": !not_null,
-                        "is_auto_increment": false,
-                    });
-                    // `type` uses `pg_type.typname` (the short internal name,
-                    // e.g. `numeric`, `int8`) matching `read_rows`'
-                    // `Type::name()` — NOT `data_type` (which is `format_type`
-                    // output, e.g. `numeric(38,10)`). One vocabulary across
-                    // tables/views/matviews (#214 item 2 + review finding).
-                    if let Some(tn) = type_name {
-                        col.as_object_mut()
-                            .unwrap()
-                            .insert("type".to_string(), json!(tn));
-                    }
-                    if let Some(oid) = oid {
-                        col.as_object_mut()
-                            .unwrap()
-                            .insert("oid".to_string(), json!(oid));
-                    }
-                    col
-                })
-                .collect();
-            ok_response(id, json!(columns))
-        }
+    // Delegate to fetch_materialized_view_columns so the standalone RPC
+    // returns the same column shape as get_columns (which routes matviews to
+    // the same function). Uses row_to_table_column with is_generated,
+    // datetime_precision, full_type, etc. (#220 item 6 + review finding).
+    match fetch_materialized_view_columns(&conn_params, schema, view_name).await {
+        Ok(columns) => ok_response(id, json!(columns)),
         Err(e) => error_response(id, -32603, &e),
     }
 }
@@ -1314,7 +1387,11 @@ async fn fetch_all_columns(
                 WHEN c.data_type = 'USER-DEFINED' THEN c.udt_name::text
                 ELSE c.data_type::text
             END AS data_type,
-            t.typname AS type_name,
+            CASE
+                WHEN t.typbasetype <> 0
+                    THEN (SELECT t2.typname FROM pg_type t2 WHERE t2.oid = t.typbasetype)
+                    ELSE t.typname
+            END AS type_name,
             a.atttypid::oid AS oid,
             c.is_nullable::text,
             c.column_default::text,
@@ -1322,7 +1399,10 @@ async fn fetch_all_columns(
             c.character_maximum_length,
             c.numeric_precision,
             c.numeric_scale,
+            c.datetime_precision,
             d.description::text AS comment,
+            a.attgenerated <> '' AS is_generated,
+            format_type(a.atttypid, a.atttypmod) AS full_type,
             (SELECT string_agg('''' || replace(e.enumlabel, '''', '''''') || '''', ',' ORDER BY e.enumsortorder)
              FROM pg_enum e
              JOIN pg_type t ON t.oid = e.enumtypid

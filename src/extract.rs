@@ -192,16 +192,18 @@ fn extract_simple_kind(col_type: &Type, row: &Row, index: usize) -> JsonValue {
 
 /// Lossless extraction for the table-copy read path (`read_rows`). Parallel to
 /// [`extract_value`], but the display-lossy scalar types use full-precision
-/// decoders: TIME/TIMESTAMP keep fractional seconds, TIMESTAMPTZ keeps the
-/// `+00:00` offset, BYTEA is base64-encoded in full (not the 10 KB preview),
-/// and NUMERIC is decoded from its base-10000 wire bytes via [`PgNumeric`]
+/// decoders: FLOAT4/FLOAT8 return NaN/Infinity as text strings (not `null`),
+/// DATE/TIMESTAMP/TIMESTAMPTZ return infinity sentinels as text (not `null`),
+/// TIME accepts 24:00:00, TIME/TIMESTAMP keep fractional seconds, TIMESTAMPTZ
+/// keeps the `+00:00` offset, BYTEA is base64-encoded in full (not the 10 KB
+/// preview), NUMERIC is decoded from its base-10000 wire bytes via [`PgNumeric`]
 /// (the display path's `rust_decimal::Decimal` is 96-bit and cannot represent
-/// wide values or `NaN`). All other scalar types delegate to
-/// [`extract_simple_kind`] (already lossless: INT, FLOAT, JSON, UUID, BOOL,
-/// TEXT, enum, DATE, TIMETZ, INTERVAL, etc.). Arrays, ranges, composites, and
-/// multiranges delegate to [`extract_value`] — temporal values nested in those
-/// stay lossy in this PR (documented limitation; the copy acceptance criteria
-/// are all scalar columns).
+/// wide values or `NaN`), and MONEY is formatted as a decimal text string (not
+/// integer cents). All other scalar types delegate to [`extract_simple_kind`]
+/// (already lossless: INT, JSON, UUID, BOOL, TEXT, enum, TIMETZ, INTERVAL,
+/// etc.). Arrays, ranges, composites, and multiranges delegate to
+/// [`extract_value`] — temporal values nested in those stay lossy in this PR
+/// (documented limitation; the copy acceptance criteria are all scalar columns).
 pub fn extract_value_lossless(row: &Row, index: usize) -> JsonValue {
     let col_type = row.columns()[index].type_().clone();
 
@@ -213,11 +215,37 @@ pub fn extract_value_lossless(row: &Row, index: usize) -> JsonValue {
     }
 }
 
-/// The lossless `Kind::Simple` bucket: overrides the five display-lossy arms
-/// (TIME, TIMESTAMP, TIMESTAMPTZ, BYTEA, NUMERIC) and delegates the rest to
-/// [`extract_simple_kind`].
+/// The lossless `Kind::Simple` bucket: overrides nine display-lossy arms
+/// (FLOAT4, FLOAT8, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, BYTEA, NUMERIC, MONEY)
+/// and delegates the rest to [`extract_simple_kind`].
 fn extract_simple_kind_lossless(col_type: &Type, row: &Row, index: usize) -> JsonValue {
     match *col_type {
+        // FLOAT4: `serde_json::Number::from_f64` rejects NaN/Infinity (JSON has
+        // no representation for them) and the display path's `float4_to_json`
+        // silently turns them into `Null` for the same reason. The lossless
+        // path returns the text strings PostgreSQL uses (`'nan'::float4` →
+        // "NaN"), so a NaN/Infinity survives the copy instead of becoming NULL.
+        ref t if *t == Type::FLOAT4 => try_extract::<f32>(row, index, |v| {
+            if v.is_nan() {
+                JsonValue::String("NaN".to_string())
+            } else if v.is_infinite() {
+                JsonValue::String(if v > 0.0 { "Infinity" } else { "-Infinity" }.to_string())
+            } else {
+                float4_to_json(v)
+            }
+        }),
+        ref t if *t == Type::FLOAT8 => try_extract::<f64>(row, index, |v| {
+            if v.is_nan() {
+                JsonValue::String("NaN".to_string())
+            } else if v.is_infinite() {
+                JsonValue::String(if v > 0.0 { "Infinity" } else { "-Infinity" }.to_string())
+            } else {
+                serde_json::Number::from_f64(v)
+                    .map(JsonValue::Number)
+                    .unwrap_or(JsonValue::Null)
+            }
+        }),
+        ref t if *t == Type::DATE => try_extract::<PgDateFull>(row, index, JsonValue::from),
         ref t if *t == Type::TIME => try_extract::<PgTimeFull>(row, index, JsonValue::from),
         ref t if *t == Type::TIMESTAMP => {
             try_extract::<PgTimestampFull>(row, index, JsonValue::from)
@@ -238,6 +266,14 @@ fn extract_simple_kind_lossless(col_type: &Type, row: &Row, index: usize) -> Jso
         ref t if *t == Type::NUMERIC => {
             try_extract::<PgNumeric>(row, index, |v| JsonValue::String(v.0))
         }
+        // MONEY: the display path decodes the i64 cents and renders them as
+        // a JS-safe integer via `i64_to_json` — losing the decimal-point
+        // semantics (`$123.45` → `12345`, a raw integer). The lossless path
+        // formats the cents as a decimal string (`12345` → `"123.45"`), so
+        // the value round-trips through `insert_records`'s money parser
+        // (#220 item 3). Matches PostgreSQL's `money_out` format: sign,
+        // dollars, '.', zero-padded 2-digit cents.
+        ref t if *t == Type::MONEY => try_extract::<PgMoneyText>(row, index, JsonValue::from),
         // All other scalar types are already lossless — reuse the display path.
         _ => extract_simple_kind(col_type, row, index),
     }
@@ -1090,11 +1126,15 @@ impl<'a> FromSql<'a> for EnumLabel {
     }
 }
 
-/// MONEY: total value in cents (or the smallest fractional unit of the
-/// database's locale). Wire format is identical to INT8 — a big-endian
-/// i64 — so decoding just reinterprets those bytes and reuses `i64_to_json`
-/// for the same JS-safe-integer stringification `INT8` gets. Matches
-/// `src-tauri/src/drivers/postgres/extract/advanced_types.rs::Money`.
+/// MONEY (display path): total value in cents (or the smallest fractional
+/// unit of the database's locale). Wire format is identical to INT8 — a
+/// big-endian i64 — so decoding just reinterprets those bytes and reuses
+/// `i64_to_json` for the same JS-safe-integer stringification `INT8` gets.
+/// Matches `src-tauri/src/drivers/postgres/extract/advanced_types.rs::Money`.
+///
+/// The lossless `read_rows` path uses [`PgMoneyText`] instead, which formats
+/// the cents as a decimal string (`"123.45"`) so the value round-trips
+/// through `insert_records` without a 100x scale error.
 pub(crate) struct Money(i64);
 
 impl<'a> FromSql<'a> for Money {
@@ -1113,6 +1153,41 @@ impl<'a> FromSql<'a> for Money {
 impl From<Money> for JsonValue {
     fn from(value: Money) -> Self {
         i64_to_json(value.0)
+    }
+}
+
+/// Lossless MONEY decoder for the table-copy read path. The display path's
+/// [`Money`] renders the raw i64 cents as a JS-safe integer (`12345` →
+/// `12345`), losing the decimal semantics. This decoder formats the cents as
+/// a decimal string matching PostgreSQL's `money_out`: sign, dollars, `.`,
+/// zero-padded 2-digit cents (`12345` → `"123.45"`, `-3` → `"-0.03"`). The
+/// string round-trips through `insert_records`'s money parser (#220 item 3).
+pub(crate) struct PgMoneyText(String);
+
+impl<'a> FromSql<'a> for PgMoneyText {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        if raw.len() < 8 {
+            return Err(format!("expected 8 bytes for MONEY, got {}", raw.len()).into());
+        }
+        let cents = i64::from_be_bytes(raw[0..8].try_into().unwrap());
+        let sign = if cents < 0 { "-" } else { "" };
+        let abs = cents.unsigned_abs();
+        let dollars = abs / 100;
+        let remaining_cents = abs % 100;
+        Ok(Self(format!("{sign}{dollars}.{remaining_cents:02}")))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::MONEY
+    }
+}
+
+impl From<PgMoneyText> for JsonValue {
+    fn from(v: PgMoneyText) -> Self {
+        JsonValue::String(v.0)
     }
 }
 
@@ -1395,6 +1470,72 @@ impl From<PgDate> for JsonValue {
     }
 }
 
+/// Lossless variant of [`PgDate`] for the table-copy read path. The display
+/// `PgDate` rejects the `i32::MAX`/`i32::MIN` infinity sentinels with `Err`
+/// (→ `null` via `try_extract`); this variant returns the text
+/// `"infinity"` / `"-infinity"` PostgreSQL uses, so a DATE infinity survives
+/// the copy instead of becoming `NULL` (#220 item 2b).
+pub(crate) struct PgDateFull {
+    /// `Some` for infinity sentinels; `None` for a real date (fields below).
+    infinity: Option<String>,
+    year: i64,
+    month: u8,
+    day: u8,
+}
+
+impl<'a> FromSql<'a> for PgDateFull {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        if raw.len() < 4 {
+            return Err(format!("expected 4 bytes for DATE, got {}", raw.len()).into());
+        }
+        let days = i32::from_be_bytes(raw[0..4].try_into().unwrap());
+        if days == i32::MAX {
+            return Ok(Self {
+                infinity: Some("infinity".to_string()),
+                year: 0,
+                month: 0,
+                day: 0,
+            });
+        }
+        if days == i32::MIN {
+            return Ok(Self {
+                infinity: Some("-infinity".to_string()),
+                year: 0,
+                month: 0,
+                day: 0,
+            });
+        }
+        let (year, month, day) = days_since_2000_to_ymd(i64::from(days));
+        Ok(Self {
+            infinity: None,
+            year,
+            month,
+            day,
+        })
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::DATE
+    }
+}
+
+impl From<PgDateFull> for JsonValue {
+    fn from(v: PgDateFull) -> Self {
+        if let Some(s) = v.infinity {
+            return JsonValue::String(s);
+        }
+        JsonValue::String(format!(
+            "{}-{:02}-{:02}",
+            format_year_chrono(v.year),
+            v.month,
+            v.day
+        ))
+    }
+}
+
 /// TIME: 8-byte big-endian i64 = microseconds since midnight (0..86_400_000_000).
 /// Fractional seconds are truncated (matches chrono `%S`, not `TimeTz`'s
 /// `.ffffff` emission — this is the whole-seconds output contract).
@@ -1565,7 +1706,12 @@ impl<'a> FromSql<'a> for PgTimeFull {
             return Err(format!("expected 8 bytes for TIME, got {}", raw.len()).into());
         }
         let micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
-        if !(0..86_400_000_000).contains(&micros) {
+        // Inclusive upper bound: 86_400_000_000 µs = 24:00:00, a valid
+        // PostgreSQL TIME value (`'24:00:00'::time` round-trips). The display
+        // path's `PgTime` uses an exclusive bound (rejects it → null); the
+        // lossless path must keep it (#220 item 2c). At 86_400_000_000 µs the
+        // arithmetic produces hrs=24, mins=0, secs=0 → "24:00:00".
+        if !(0..=86_400_000_000).contains(&micros) {
             return Err(format!("time microseconds out of range: {micros}").into());
         }
         let hrs = (micros / 3_600_000_000) as u8;
@@ -1612,6 +1758,12 @@ pub(crate) struct PgTimestampFull {
     mins: u8,
     secs: u8,
     microseconds: u32,
+    /// Set to `Some("infinity")` / `Some("-infinity")` when the wire value is
+    /// the `i64::MAX` / `i64::MIN` sentinel. When `Some`, all other fields are
+    /// zero and `From<Self> for JsonValue` emits the string directly — so a
+    /// TIMESTAMP infinity survives the lossless copy as the text PostgreSQL
+    /// uses, instead of the `null` the display path produces (#220 item 2b).
+    infinity: Option<String>,
 }
 
 impl<'a> FromSql<'a> for PgTimestampFull {
@@ -1623,8 +1775,29 @@ impl<'a> FromSql<'a> for PgTimestampFull {
             return Err(format!("expected 8 bytes for TIMESTAMP, got {}", raw.len()).into());
         }
         let micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
-        if micros == i64::MAX || micros == i64::MIN {
-            return Err("infinity/-infinity sentinel not representable".into());
+        if micros == i64::MAX {
+            return Ok(Self {
+                year: 0,
+                month: 0,
+                day: 0,
+                hrs: 0,
+                mins: 0,
+                secs: 0,
+                microseconds: 0,
+                infinity: Some("infinity".to_string()),
+            });
+        }
+        if micros == i64::MIN {
+            return Ok(Self {
+                year: 0,
+                month: 0,
+                day: 0,
+                hrs: 0,
+                mins: 0,
+                secs: 0,
+                microseconds: 0,
+                infinity: Some("-infinity".to_string()),
+            });
         }
         let days = micros.div_euclid(86_400_000_000);
         let rem = micros.rem_euclid(86_400_000_000);
@@ -1643,6 +1816,7 @@ impl<'a> FromSql<'a> for PgTimestampFull {
             mins,
             secs,
             microseconds,
+            infinity: None,
         })
     }
 
@@ -1653,6 +1827,9 @@ impl<'a> FromSql<'a> for PgTimestampFull {
 
 impl From<PgTimestampFull> for JsonValue {
     fn from(v: PgTimestampFull) -> Self {
+        if let Some(s) = v.infinity {
+            return JsonValue::String(s);
+        }
         let mut s = format!(
             "{}-{:02}-{:02} {:02}:{:02}:{:02}",
             format_year_chrono(v.year),
@@ -1691,8 +1868,33 @@ impl<'a> FromSql<'a> for PgTimestampTzFull {
             return Err(format!("expected 8 bytes for TIMESTAMPTZ, got {}", raw.len()).into());
         }
         let micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
-        if micros == i64::MAX || micros == i64::MIN {
-            return Err("infinity/-infinity sentinel not representable".into());
+        if micros == i64::MAX {
+            return Ok(Self {
+                inner: PgTimestampFull {
+                    year: 0,
+                    month: 0,
+                    day: 0,
+                    hrs: 0,
+                    mins: 0,
+                    secs: 0,
+                    microseconds: 0,
+                    infinity: Some("infinity".to_string()),
+                },
+            });
+        }
+        if micros == i64::MIN {
+            return Ok(Self {
+                inner: PgTimestampFull {
+                    year: 0,
+                    month: 0,
+                    day: 0,
+                    hrs: 0,
+                    mins: 0,
+                    secs: 0,
+                    microseconds: 0,
+                    infinity: Some("-infinity".to_string()),
+                },
+            });
         }
         let days = micros.div_euclid(86_400_000_000);
         let rem = micros.rem_euclid(86_400_000_000);
@@ -1712,6 +1914,7 @@ impl<'a> FromSql<'a> for PgTimestampTzFull {
                 mins,
                 secs,
                 microseconds,
+                infinity: None,
             },
         })
     }
@@ -1724,9 +1927,14 @@ impl<'a> FromSql<'a> for PgTimestampTzFull {
 impl From<PgTimestampTzFull> for JsonValue {
     fn from(v: PgTimestampTzFull) -> Self {
         let mut s = v.inner.into();
-        // `PgTimestampFull::into` produced `JsonValue::String`; append `+00:00`.
+        // `PgTimestampFull::into` produced `JsonValue::String`. For a normal
+        // timestamp, append the `+00:00` UTC offset. For an infinity
+        // sentinel the string is already "infinity"/"-infinity" — PostgreSQL
+        // emits no timezone suffix for infinite timestamptz, so don't append.
         if let JsonValue::String(ref mut text) = s {
-            text.push_str("+00:00");
+            if !text.ends_with("infinity") {
+                text.push_str("+00:00");
+            }
         }
         s
     }
