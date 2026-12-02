@@ -295,9 +295,10 @@ pub async fn get_column_types_map(
             let name: String = r.try_get("column_name").ok()?;
             let ty: String = r.try_get("resolved_type").ok()?;
             let char_max_len: Option<i64> = r
-                .try_get::<_, Option<i64>>("character_maximum_length")
+                .try_get::<_, Option<i32>>("character_maximum_length")
                 .ok()
-                .flatten();
+                .flatten()
+                .map(|v| v as i64);
             Some((
                 name,
                 ColumnTypeInfo {
