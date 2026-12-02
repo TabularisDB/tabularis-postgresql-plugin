@@ -285,3 +285,30 @@ async fn manual_commit_without_a_session_is_refused() {
     let refused = call("execute_query", request).await.unwrap_err();
     assert!(refused.contains("session_id"), "{refused}");
 }
+
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST)"]
+async fn a_commit_sent_during_a_run_waits_for_it_and_commits_its_change() {
+    let table = Scratch::new().await;
+    let session = "manual-commit-in-flight";
+    let slow_update = format!(
+        "UPDATE {} SET v = 9 FROM (SELECT pg_sleep(1)) AS pause",
+        table.0
+    );
+
+    let run = tokio::spawn(async move { run_manual(session, &slow_update).await });
+    // Sent while the UPDATE still sleeps.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let committed = call("commit_session", json!({"session_id": session})).await;
+
+    let (updated, _) = run.await.unwrap();
+    updated.unwrap();
+    assert_eq!(committed.unwrap(), json!({"in_transaction": false}));
+    assert!(!session_state(session).await);
+    assert_eq!(
+        table.value_seen_elsewhere().await,
+        json!(9),
+        "the commit queued behind the run and committed its change"
+    );
+    table.drop_table().await;
+}
