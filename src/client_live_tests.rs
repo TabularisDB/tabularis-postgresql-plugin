@@ -497,7 +497,7 @@ async fn read_rows_returns_lossless_values_for_table_copy() {
 
 /// A `read_rows` with a `session_id` pages through a server-side cursor inside
 /// a `REPEATABLE READ` snapshot (#214 item 4): page 1 DECLAREs the cursor and
-/// FETCHes the first batch; page 2 FETCHes the next batch from the same cursor
+/// FETCHes the first page; page 2 FETCHes the next page from the same cursor
 /// (linear, one stable order — no `LIMIT/OFFSET` re-read). A row inserted
 /// between page 1 and page 2 is NOT visible to page 2 (the snapshot was taken
 /// at page 1's BEGIN), so rows are not skipped or repeated when the source
@@ -576,7 +576,7 @@ async fn read_rows_session_holds_a_repeatable_read_snapshot_across_pages() {
     .await
     .unwrap();
 
-    // Page 2: same session_id → FETCHes the next batch from the same cursor
+    // Page 2: same session_id → FETCHes the next page from the same cursor
     // (page 2 advances past rows 1-2). Row 3 IS visible (it was in the table
     // before page 1's BEGIN); row 4 is NOT (inserted after the snapshot). A
     // non-snapshot read would see row 4.
@@ -880,6 +880,239 @@ async fn read_rows_session_cursor_pages_a_large_table_linearly() {
     }
 
     // Release the session (ROLLBACK drops the cursor).
+    let release_req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        "session_id": session,
+    });
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        release_session(json!(99), &release_req),
+    )
+    .await;
+
+    let _ = client::execute_typed(&params, &format!("DROP TABLE IF EXISTS {table}"), &[]).await;
+    let key = connection_key(&params);
+    POOLS.lock().unwrap().remove(&key);
+}
+
+/// A session-pinned `read_rows` bounds the response by bytes, not just rows
+/// (#215): a table with large `bytea` values is paged so no single response
+/// exceeds the byte budget. The `MOVE BACKWARD` rewind is load-bearing — a
+/// missing rewind would drop rows. Asserts every row appears exactly once
+/// across pages (no skips, no repeats), and that a single row larger than the
+/// budget still goes out as one row (always-at-least-one).
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn read_rows_session_cursor_bounds_response_by_bytes_for_large_bytea() {
+    use crate::client;
+    use crate::handlers::copy::read_rows;
+    use crate::handlers::query::release_session;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password())
+        .expect("PG_PLUGIN_TEST_HOST not set — set PG_PLUGIN_TEST_HOST=127.0.0.1 (and optionally PG_PLUGIN_TEST_PORT/USER/DB) to run live tests");
+
+    let table = format!("plugin_test_215_blob_{}", uuid::Uuid::new_v4().simple());
+    let session = format!("copy_{}", uuid::Uuid::new_v4().simple());
+
+    // 10 rows of ~5 MB bytea each. The 16 MB budget fits ~3 rows per page.
+    // (5 MB → ~6.7 MB base64; 3 rows ≈ 20 MB JSON > 16 MB budget → page 1
+    // returns 2 rows, not 3. The exact split depends on JSON overhead; the
+    // test asserts the *total* is 10 with no skips/repeats, not the per-page
+    // count.)
+    let blob_5mb = "decode(repeat('AB', 5000000), 'hex')".to_string();
+    for stmt in [
+        format!("DROP TABLE IF EXISTS {table}"),
+        format!("CREATE TABLE {table} (id int primary key, data bytea)"),
+        format!(
+            "INSERT INTO {table} (id, data) VALUES \
+             (1, {blob_5mb}), (2, {blob_5mb}), (3, {blob_5mb}), (4, {blob_5mb}), (5, {blob_5mb}), \
+             (6, {blob_5mb}), (7, {blob_5mb}), (8, {blob_5mb}), (9, {blob_5mb}), (10, {blob_5mb})"
+        ),
+    ] {
+        client::execute_typed(&params, &stmt, &[])
+            .await
+            .unwrap_or_else(|e| panic!("setup failed ({stmt}): {e}"));
+    }
+
+    let base_req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        "session_id": session,
+        "query": format!("SELECT id, data FROM {table} ORDER BY id"),
+        // Large limit so the byte budget (not the row count) drives paging.
+        "limit": 1000,
+    });
+
+    // Page through, collecting every id. The byte budget caps each page at
+    // ~2-3 rows; MOVE BACKWARD rewinds the unreturned rows so the next page
+    // picks them up. Assert all 10 ids appear exactly once, in order.
+    let mut seen: Vec<i64> = Vec::new();
+    let mut page = 1u64;
+    let mut saw_short_page = false;
+    loop {
+        let mut req = base_req.clone();
+        req["page"] = json!(page);
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            read_rows(json!(page), &req),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("read_rows page {page} hung"));
+        assert!(resp.get("error").is_none(), "page {page}: {resp}");
+        let rows = resp["result"]["rows"].as_array().unwrap();
+        let has_more = resp["result"]["has_more"].as_bool().unwrap();
+
+        // Every page must have at least one row (always-at-least-one rule).
+        assert!(
+            !rows.is_empty() || !has_more,
+            "page {page}: empty page with has_more=true would loop forever"
+        );
+
+        // The byte budget (not the row count) drives paging here: with 10
+        // rows of ~6.7 MB JSON each and a 16 MB budget, each page holds ~2
+        // rows — well under the 1000-row limit. If no page is short, the
+        // budget threshold is not actually firing (e.g. MAX_RESPONSE_BYTES
+        // is usize::MAX).
+        if has_more && rows.len() < 1000 {
+            saw_short_page = true;
+        }
+
+        for row in rows {
+            let arr = row.as_array().unwrap();
+            seen.push(arr[0].as_i64().unwrap());
+            // The bytea value should be a BLOB string with the full 5 MB size.
+            let blob_str = arr[1].as_str().expect("bytea is a BLOB string");
+            assert!(
+                blob_str.starts_with("BLOB:5000000:"),
+                "page {page}: bytea size header: {blob_str}"
+            );
+        }
+
+        if !has_more {
+            break;
+        }
+        page += 1;
+        if page > 20 {
+            panic!(
+                "byte-budget paging did not terminate; seen {} rows",
+                seen.len()
+            );
+        }
+    }
+
+    // The byte budget must actually fire — at least one page was short
+    // (fewer rows than the 1000-row limit) with has_more=true.
+    assert!(
+        saw_short_page,
+        "byte budget should cap at least one page below the 1000-row limit"
+    );
+
+    // Every row exactly once, in order — MOVE BACKWARD rewound unreturned rows
+    // so none were skipped, and the cursor's stable order means no repeats.
+    assert_eq!(seen.len(), 10, "saw 10 rows total: {seen:?}");
+    for (i, &id) in seen.iter().enumerate() {
+        assert_eq!(
+            id,
+            (i + 1) as i64,
+            "row {} is id {} (expected {}): out of order",
+            i,
+            id,
+            i + 1
+        );
+    }
+
+    // Release the session (ROLLBACK drops the cursor).
+    let release_req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        "session_id": session,
+    });
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        release_session(json!(99), &release_req),
+    )
+    .await;
+
+    let _ = client::execute_typed(&params, &format!("DROP TABLE IF EXISTS {table}"), &[]).await;
+    let key = connection_key(&params);
+    POOLS.lock().unwrap().remove(&key);
+}
+
+/// A single row larger than the byte budget still goes out as one response
+/// (always-at-least-one rule, #215): a ~17.3 MB bytea in a 16 MB budget returns
+/// as one row on its own page, has_more=false. The row's JSON (13 MB bytea →
+/// ~17.3 MB base64 + BLOB prefix) exceeds MAX_RESPONSE_BYTES (16 MB), so the
+/// budget check fires — but the `!result_rows.is_empty()` guard ensures the
+/// first row is always included regardless of size.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn read_rows_session_cursor_returns_one_oversized_row_alone() {
+    use crate::client;
+    use crate::handlers::copy::read_rows;
+    use crate::handlers::query::release_session;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password())
+        .expect("PG_PLUGIN_TEST_HOST not set — set PG_PLUGIN_TEST_HOST=127.0.0.1 (and optionally PG_PLUGIN_TEST_PORT/USER/DB) to run live tests");
+
+    let table = format!(
+        "plugin_test_215_oversized_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let session = format!("copy_{}", uuid::Uuid::new_v4().simple());
+
+    // 13 MB bytea → ~17.3 MB base64 JSON, exceeding the 16 MB budget. This
+    // exercises the always-at-least-one rule: the first row exceeds the budget
+    // but is still returned (the budget check skips the first row).
+    let blob_oversized = "decode(repeat('CD', 13000000), 'hex')".to_string();
+    for stmt in [
+        format!("DROP TABLE IF EXISTS {table}"),
+        format!("CREATE TABLE {table} (id int primary key, data bytea)"),
+        format!("INSERT INTO {table} (id, data) VALUES (1, {blob_oversized})"),
+    ] {
+        client::execute_typed(&params, &stmt, &[])
+            .await
+            .unwrap_or_else(|e| panic!("setup failed ({stmt}): {e}"));
+    }
+
+    let req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        "session_id": session,
+        "query": format!("SELECT id, data FROM {table} ORDER BY id"),
+        "limit": 1000,
+        "page": 1,
+    });
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        read_rows(json!(1), &req),
+    )
+    .await
+    .expect("read_rows hung");
+    assert!(resp.get("error").is_none(), "oversized row: {resp}");
+    let rows = resp["result"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "one oversized row on its own page: {rows:?}");
+    let has_more = resp["result"]["has_more"].as_bool().unwrap();
+    assert!(
+        !has_more,
+        "single row exhausted the cursor: has_more should be false"
+    );
+    let blob_str = rows[0].as_array().unwrap()[1]
+        .as_str()
+        .expect("bytea BLOB string");
+    assert!(
+        blob_str.starts_with("BLOB:13000000:"),
+        "bytea size header (13 MB = 13000000 bytes): {blob_str}"
+    );
+
     let release_req = json!({
         "driver": "postgresql",
         "host": params.host, "port": params.port,

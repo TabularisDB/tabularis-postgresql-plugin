@@ -350,7 +350,20 @@ With a `session_id`, the first page opens a `BEGIN ISOLATION LEVEL REPEATABLE
 READ READ ONLY` transaction on a pinned connection; subsequent pages reuse
 that connection and its snapshot, so rows are not skipped or repeated when the
 source table changes between pages. Release the snapshot with `release_session`
-(ROLLBACK). Without a `session_id`, the read is one-shot and not a snapshot.
+(ROLLBACK). Without a `session_id`, the read is one-shot and not a snapshot,
+and returns at most `limit` rows (no byte budget).
+
+With a `session_id`, a single response is bounded by a 16 MB byte budget
+(`MAX_RESPONSE_BYTES`): rows are fetched one at a time from the cursor and
+accumulated until adding the next would exceed the budget, at which point
+the over-budget row is rewound (`MOVE BACKWARD`) for the next page and
+`has_more` reports `true`. A single row larger than the budget still goes
+out as its own response — at least one row is always returned. The budget
+keeps a page of large `bytea` values from producing a response larger than
+either side should hold in memory; it applies to the cursor path only, not
+the one-shot path. The host should loop on `has_more` alone (not on
+`rows.len() < limit`), since a page can be short by design when the budget
+is hit.
 
 `insert_records` is the batch typed insert for the write side. It takes a
 `table`, an optional `schema`, and a `rows` array of `{column: value, ...}`

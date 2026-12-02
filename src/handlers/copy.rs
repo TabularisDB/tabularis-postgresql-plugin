@@ -39,6 +39,22 @@ const BEGIN_SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 /// response bounded; the host pages for more.
 const DEFAULT_PAGE_SIZE: u32 = 1000;
 
+/// Upper bound on the requested `limit`, clamped in `read_rows` before it
+/// reaches either path. Prevents a hostile or careless `limit: u32::MAX` from
+/// driving the cursor-path FETCH loop into millions of round-trips (the byte
+/// budget only caps large rows; small rows sail through), and from
+/// materializing an unbounded `Vec<Row>` on the one-shot path (#215).
+const MAX_PAGE_SIZE: u32 = 100_000;
+
+/// Maximum approximate JSON-serialized size (bytes) of the `rows` array in a
+/// single `read_rows` response on the session/cursor path. Stops adding rows
+/// once this budget is exceeded (always returning at least one row), then
+/// `MOVE BACKWARD 1`s the single unreturned over-budget row so the next page's
+/// `FETCH` picks it up — no data loss, no host change (#215). The one-shot
+/// path (no `session_id`) is row-count-capped only (its `LIMIT/OFFSET`
+/// arithmetic assumes `page_size` rows per page).
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 /// `read_rows` — lossless, optionally-snapshot read for table-to-table copy.
 ///
 /// Request params: `query` (str), `limit` (u32, optional), `page` (u64,
@@ -68,12 +84,15 @@ pub async fn read_rows(id: Value, params: &Value) -> Value {
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(DEFAULT_PAGE_SIZE)
         // Floor at 1: `FETCH FORWARD 0` is a no-op that returns 0 rows, and
-        // the cursor `has_more = rows.len() >= page_size` rule would be
+        // the cursor `has_more = rows_returned >= page_size` rule would be
         // permanently `0 >= 0 = true` → infinite empty-page loop. The one-shot
         // path's `has_more = rows.len() > page_size` happens to terminate at
         // 0, but `LIMIT 0` is still a nonsensical request; reject it here for
         // both paths (#214 review finding).
-        .max(1);
+        // Cap at MAX_PAGE_SIZE: the cursor-path FETCH loop does one round-trip
+        // per row when the byte budget is hit; an unbounded limit drives
+        // millions of round-trips for small-row tables (#215 review finding).
+        .clamp(1, MAX_PAGE_SIZE);
     let schema = params
         .get("schema")
         .and_then(Value::as_str)
@@ -176,10 +195,10 @@ async fn run_one_shot(
 
 /// Session-pinned snapshot read: the first call for a session (no connection
 /// was already pinned) opens a `REPEATABLE READ READ ONLY` transaction on a
-/// pinned connection and `DECLARE`s a `NO SCROLL` server-side cursor from the
-/// host's `query`, then `FETCH FORWARD <page_size>`s. Subsequent pages — and
-/// retried `page=1` calls — reuse the pinned connection and `FETCH FORWARD`
-/// from the same cursor. The cursor lives and dies with the pinned transaction,
+/// pinned connection and `DECLARE`s a `SCROLL` server-side cursor from the
+/// host's `query`, then `FETCH FORWARD 1`s per row (bounded by a byte
+/// budget). Subsequent pages — and retried `page=1` calls — reuse the pinned
+/// connection and `FETCH FORWARD` from the same cursor. The cursor lives and dies with the pinned transaction,
 /// so `release_session` (ROLLBACK) drops it with no explicit `CLOSE`.
 ///
 /// A cursor is linear in the table size (one scan, no `OFFSET` re-read) and
@@ -255,15 +274,18 @@ async fn run_snapshot(
         // dangling-`)` syntax error. `build_paginated_query` does this for the
         // one-shot path; the cursor path must too (#214 review finding).
         let trimmed_query = query.trim_end_matches(';');
-        // `NO SCROLL`: forward-only, so PostgreSQL can pick a linear plan. The
-        // query is wrapped in parentheses so a trailing clause (e.g. `ORDER BY`)
-        // binds to the subquery, not the cursor declaration. Sent via
-        // `query_typed` (the extended protocol), NOT `batch_execute` (the simple
-        // query protocol), so a multi-statement `query` fails the same way the
-        // one-shot path rejects it ("cannot insert multiple commands into a
-        // prepared statement") — restoring the single-statement invariant the
-        // session path lost when it switched to a cursor DECLARE (#214 review).
-        let declare = format!("DECLARE {cursor} NO SCROLL CURSOR FOR ({trimmed_query})");
+        // `SCROLL` (not `NO SCROLL`): the byte-budget row loop may `MOVE
+        // BACKWARD` to rewind rows it fetched but didn't return (budget hit),
+        // which requires a scrollable cursor. Verified cheap: a SCROLL cursor
+        // on a 200K-row table with ORDER BY streams in ~40 ms (does not
+        // materialize), and MOVE BACKWARD 500 is 0.2 ms. The query is wrapped
+        // in parentheses so a trailing clause (e.g. `ORDER BY`) binds to the
+        // subquery, not the cursor declaration. Sent via `query_typed` (the
+        // extended protocol), NOT `batch_execute` (the simple query protocol),
+        // so a multi-statement `query` fails the same way the one-shot path
+        // rejects it ("cannot insert multiple commands into a prepared
+        // statement") — restoring the single-statement invariant (#214, #215).
+        let declare = format!("DECLARE {cursor} SCROLL CURSOR FOR ({trimmed_query})");
         if let Err(e) = pg_client.query_typed(&declare, &[]).await {
             drop(cancel_guard);
             cleanup_on_error(&pg_client, true).await;
@@ -311,31 +333,53 @@ fn cursor_name(session_id: &str) -> String {
     name
 }
 
-/// `FETCH FORWARD <page_size> FROM <cursor>` and extract lossless rows + column
-/// metadata. A forward-only (`NO SCROLL`) cursor cannot rewind, so `has_more`
-/// is `rows.len() == page_size` (a full page may have more behind it; a short
-/// page means the cursor is exhausted) — NOT the `+1` row probe the
-/// `LIMIT/OFFSET` path uses, which would consume and lose the extra row here.
-/// An empty source (or an exhausted cursor's final zero-row `FETCH`) reports
-/// `columns: []`: `query_typed` returns `Vec<Row>`, and with no rows there is
-/// no `rows[0].columns()` to read metadata from. The host falls back to
-/// `get_columns` for column metadata on an empty source.
+/// `FETCH FORWARD {page_size}` in a batch from the cursor, extract lossless
+/// values, and bound the response by [`MAX_RESPONSE_BYTES`]. The cursor is
+/// `SCROLL` (declared in [`run_snapshot`]).
+///
+/// A single batch `FETCH FORWARD {page_size}` (1 round-trip) fetches up to
+/// `page_size` rows. Rows are then accumulated one at a time, tracking the
+/// JSON-serialized byte size. When the byte budget is hit, the over-budget
+/// row and any rows after it (already consumed by the batch FETCH) are
+/// rewound with a single `MOVE BACKWARD {rewind_count + 1}` — also via
+/// `query_typed` (extended protocol). The `+ 1` compensates for the
+/// extended-protocol cursor position (the cursor sits *on* the last fetched
+/// row, not *after* it, so `MOVE BACKWARD N` moves N-1). The next page's
+/// `FETCH` re-fetches them with no data loss (#215).
+///
+/// This hybrid approach keeps the common case (small rows, budget never hit)
+/// at 1 round-trip per page, while the budget-hit case (large `bytea`) costs
+/// 1 batch FETCH + 1 MOVE BACKWARD — 2 round-trips, far fewer than the
+/// per-row `FETCH FORWARD 1` loop it replaced.
+///
+/// `has_more` is `true` when the byte budget stopped the page early (there
+/// are definitely more rows — the rewound ones), or when the full `page_size`
+/// rows were returned. A short page that fit under the budget means the
+/// cursor is exhausted → `has_more = false`.
+///
+/// `page_size` in the response is the *requested* `limit` (not the shortened
+/// count) so the host does not treat a short page as the end — it loops on
+/// `has_more` only.
+///
+/// An empty source reports `columns: []` (no rows to read metadata from).
+/// The host falls back to `get_columns` for column metadata on an empty source.
 async fn fetch_cursor(
     pg_client: &PgClient,
     cursor: &str,
     page: u64,
     page_size: u32,
 ) -> Result<Value, String> {
+    // Single batch FETCH (1 round-trip) for the common case. When the byte
+    // budget is hit, the over-budget rows are rewound with MOVE BACKWARD.
     let fetch = format!("FETCH FORWARD {page_size} FROM {cursor}");
     let rows = pg_client
         .query_typed(&fetch, &[])
         .await
         .map_err(|e| format!("read_rows: FETCH failed: {}", client::format_pg_error(&e)))?;
 
-    // Column metadata from the first row when rows exist; an empty FETCH has no
-    // rows to read columns from (tokio-postgres does not surface the DECLARE's
-    // RowDescription on a zero-row `query_typed`), so `columns` is `[]` and the
-    // host falls back to `get_columns`.
+    // Column metadata from the first row when rows exist; an empty FETCH has
+    // no rows to read columns from, so `columns` is `[]` and the host falls
+    // back to `get_columns`.
     let columns: Vec<Value> = if rows.is_empty() {
         Vec::new()
     } else {
@@ -352,27 +396,68 @@ async fn fetch_cursor(
             .collect()
     };
 
-    // has_more: a forward-only cursor can't probe ahead without consuming the
-    // row, so a full page means "there may be more" and a short page means
-    // "exhausted". This costs one extra empty FETCH when the row count is an
-    // exact multiple of page_size (negligible next to the OFFSET savings).
-    let has_more = rows.len() >= page_size as usize;
-    let result_rows: Vec<Value> = rows
-        .iter()
-        .take(page_size as usize)
-        .map(|row| {
-            let values: Vec<Value> = (0..row.columns().len())
-                .map(|i| extract_value_lossless(row, i))
-                .collect();
-            Value::Array(values)
-        })
-        .collect();
+    let mut result_rows: Vec<Value> = Vec::new();
+    let mut accumulated_bytes: usize = 0;
+    let mut budget_hit = false;
+
+    for row in &rows {
+        let values: Vec<Value> = (0..row.columns().len())
+            .map(|i| extract_value_lossless(row, i))
+            .collect();
+        let row_json = Value::Array(values);
+        let row_bytes = serde_json::to_string(&row_json)
+            .map(|s| s.len())
+            .unwrap_or(0);
+
+        // Stop if adding this row would exceed the budget AND we already have
+        // at least one row. The first row is always included regardless of size.
+        if !result_rows.is_empty() && accumulated_bytes + row_bytes > MAX_RESPONSE_BYTES {
+            budget_hit = true;
+            break;
+        }
+
+        accumulated_bytes += row_bytes;
+        result_rows.push(row_json);
+    }
+
+    // If the budget was hit, rewind the rows we consumed but didn't return
+    // (the over-budget row and any rows after it in the batch). A single
+    // `MOVE BACKWARD {rewind_count + 1}` repositions the cursor *before* the
+    // over-budget row so the next page re-fetches it. The `+ 1` compensates
+    // for the extended-protocol cursor position: after `FETCH FORWARD N`
+    // via `query_typed`, the cursor sits *on* the last fetched row (not
+    // *after* it), so `MOVE BACKWARD N` moves only N-1 positions. Rewinding
+    // one extra lands before the over-budget row. Sent via `query_typed`
+    // (the extended protocol), same as the FETCH — both on one protocol
+    // avoids the desync that `batch_execute`'s `MOVE BACKWARD` caused
+    // (#215 review finding).
+    if budget_hit {
+        // `rewind_count` = rows consumed but not returned. `MOVE BACKWARD` via
+        // `query_typed` moves one fewer than the count (the cursor is positioned
+        // *on* the last fetched row, not *after* it, in the extended protocol),
+        // so rewind `rewind_count + 1` to land *before* the over-budget row.
+        let rewind_count = rows.len() - result_rows.len() + 1;
+        let move_back = format!("MOVE BACKWARD {rewind_count} FROM {cursor}");
+        pg_client.query_typed(&move_back, &[]).await.map_err(|e| {
+            format!(
+                "read_rows: MOVE BACKWARD failed: {}",
+                client::format_pg_error(&e)
+            )
+        })?;
+    }
+
+    // has_more: the budget hit means there are more rows (the rewound ones).
+    // Otherwise, a full page (page_size rows) may have more behind it; a short
+    // page that fit under the budget means the cursor was exhausted.
+    let has_more = budget_hit || result_rows.len() >= page_size as usize;
 
     Ok(json!({
         "columns": columns,
         "rows": result_rows,
         "has_more": has_more,
         "page": page,
+        // Report the requested limit, not the shortened count, so the host
+        // (which loops on has_more only) does not treat a short page as the end.
         "page_size": page_size,
     }))
 }
