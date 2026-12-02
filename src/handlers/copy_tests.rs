@@ -3,7 +3,7 @@
 //! exercise the request-validation surface that does NOT need a connection:
 //! an empty/missing `query` returns a clear error before any DB call.
 
-use crate::handlers::copy::{insert_records, read_rows};
+use crate::handlers::copy::{insert_records, read_rows, strip_trailing_line_comment};
 use serde_json::{json, Value};
 
 #[tokio::test]
@@ -179,4 +179,65 @@ async fn read_rows_rejects_a_non_result_set_query_on_the_session_path() {
         resp.get("error").is_some(),
         "non-result-set should error: {resp}"
     );
+}
+
+// --- strip_trailing_line_comment (#222) ---
+
+#[test]
+fn strip_removes_a_trailing_comment() {
+    assert_eq!(
+        strip_trailing_line_comment("SELECT 1 -- get count"),
+        "SELECT 1"
+    );
+}
+
+#[test]
+fn strip_preserves_a_query_with_no_comment() {
+    assert_eq!(
+        strip_trailing_line_comment("SELECT 1, 2, 3"),
+        "SELECT 1, 2, 3"
+    );
+}
+
+#[test]
+fn strip_only_strips_the_last_line() {
+    // `--` on an earlier line (an inline comment before a WHERE clause) is
+    // NOT stripped — only a trailing comment on the last line is.
+    let q = "SELECT 1 -- first\nFROM t -- last";
+    assert_eq!(strip_trailing_line_comment(q), "SELECT 1 -- first\nFROM t");
+}
+
+#[test]
+fn strip_handles_doubled_single_quotes() {
+    // `WHERE name = 'it''s here' -- c`: the `''` is an escaped quote inside
+    // the string, so the `--` is outside the string and should be stripped.
+    assert_eq!(
+        strip_trailing_line_comment("SELECT * FROM t WHERE name = 'it''s here' -- c"),
+        "SELECT * FROM t WHERE name = 'it''s here'"
+    );
+}
+
+#[test]
+fn strip_does_not_strip_dashdash_inside_a_string() {
+    // `--` inside a string literal on the last line is not a comment.
+    assert_eq!(
+        strip_trailing_line_comment("SELECT 'a--b'"),
+        "SELECT 'a--b'"
+    );
+}
+
+#[test]
+fn strip_handles_doubled_quotes_before_dashdash_in_string() {
+    // `SELECT 'a''b--c'`: the `--` is inside the string (after an escaped
+    // quote), so it must NOT be stripped.
+    assert_eq!(
+        strip_trailing_line_comment("SELECT 'a''b--c'"),
+        "SELECT 'a''b--c'"
+    );
+}
+
+#[test]
+fn strip_preserves_trailing_semicolon_after_comment() {
+    // A trailing comment after a semicolon is stripped, leaving the semicolon.
+    assert_eq!(strip_trailing_line_comment("SELECT 1; -- c"), "SELECT 1;");
 }

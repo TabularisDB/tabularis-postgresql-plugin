@@ -50,16 +50,26 @@ pub fn clear_copy_session_query(session_id: &str) {
 }
 
 /// Strip a trailing `-- ...` line comment from a query string. The
-/// cursor path's `build_paginated_query` uses a comment-aware lexer; the
+/// one-shot path's `build_paginated_query` uses a comment-aware lexer; the
 /// cursor path must too, or a trailing `-- comment` breaks DECLARE (#222).
-/// This is a simple version that doesn't handle `--` inside strings -- the
-/// query comes from the host (trusted) and is a single SELECT.
-fn strip_trailing_line_comment(query: &str) -> &str {
-    if let Some(pos) = query.rfind("--") {
-        let before = &query[..pos];
-        let single_quotes = before.matches('\'').count() - before.matches("''").count();
+/// This handles only a trailing comment on the *last line* — `--` on an
+/// earlier line (e.g. an inline comment before a WHERE clause) is NOT
+/// stripped. The query comes from the host (trusted) and is a single SELECT.
+pub(crate) fn strip_trailing_line_comment(query: &str) -> &str {
+    // Find the start of the last line (after the last newline).
+    let last_line_start = query.rfind('\n').map(|p| p + 1).unwrap_or(0);
+    let last_line = &query[last_line_start..];
+
+    // Check if the last line starts with or contains `--` (outside strings).
+    if let Some(pos) = last_line.find("--") {
+        let before_last_line = &query[..last_line_start + pos];
+        // Count unescaped single quotes across the ENTIRE string before the `--`.
+        // Each `''` pair consumes 2 quote chars, so subtract 2× the pair count.
+        let single_quotes =
+            before_last_line.matches('\'').count() - 2 * before_last_line.matches("''").count();
         if single_quotes.is_multiple_of(2) {
-            return before.trim_end();
+            // Not inside a string — strip the comment.
+            return before_last_line.trim_end();
         }
     }
     query
@@ -221,13 +231,16 @@ async fn run_one_shot(
     let result = fetch_lossless(&pg_client, final_query, page, page_size).await;
     // End the read-only transaction: COMMIT on success, ROLLBACK on failure.
     // Both end the transaction so the connection returns to the pool clean.
+    // `SET LOCAL` (e.g. search_path) is transaction-scoped and is reverted by
+    // COMMIT/ROLLBACK — no extra cleanup needed. We do NOT run `RESET ALL`
+    // here because it would also wipe the startup script's session-level GUCs
+    // and the `app.tabularis_base_search_path` snapshot GUC that prevents
+    // search_path accumulation (#51). A query that sets a *session-level* GUC
+    // via `set_config(..., false)` would leak, but that is the caller's
+    // responsibility — the host only sends `SELECT` on this path.
     let _ = pg_client
         .batch_execute(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
         .await;
-    // Clear any session-level GUCs the read may have set (e.g. SET LOCAL
-    // search_path) so they don't leak to the next borrower via the recycled
-    // pooled connection (#222).
-    let _ = pg_client.batch_execute("RESET ALL").await;
     drop(cancel_guard);
     result
 }

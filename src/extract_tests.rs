@@ -2366,14 +2366,17 @@ fn pg_timestamptz_full_decodes_infinity_sentinel_as_text_no_offset() {
 }
 
 #[test]
-fn pg_timestamp_full_year_10000_keeps_plus_sign() {
+fn pg_timestamp_full_year_10000_no_plus_sign() {
     use tokio_postgres::types::FromSql;
     // 10000-01-01 00:00:00 = 2921940 days * 86_400_000_000 µs/day.
+    // PostgreSQL's date/timestamp input parser rejects the `+` prefix
+    // ("time zone displacement out of range"), so the lossless path must
+    // emit `10000-01-01` (no `+`), not `+10000-01-01`.
     let bytes = (2_921_940_i64 * 86_400_000_000).to_be_bytes();
     let t = crate::extract::PgTimestampFull::from_sql(&Type::TIMESTAMP, &bytes).unwrap();
     assert_eq!(
         serde_json::Value::from(t),
-        serde_json::json!("+10000-01-01 00:00:00")
+        serde_json::json!("10000-01-01 00:00:00")
     );
 }
 
@@ -2531,7 +2534,7 @@ fn interval_formats_all_three_components() {
     // 3 months + 2 days + 1 hour 30 min: "3 mons 2 days 01:30:00"
     let micros = 3_600_000_000 + (30 * 60_000_000); // 1h30m in micros
     let v = decode_interval(micros, 2, 3);
-    assert_eq!(v, serde_json::json!("3 mons 2 days 1:30:00"));
+    assert_eq!(v, serde_json::json!("3 mons 2 days 01:30:00"));
 }
 
 #[test]
@@ -2545,14 +2548,14 @@ fn interval_zero_decodes_to_00_00_00() {
 fn interval_negative_microseconds_get_sign_prefix() {
     // -1 hour = -3600000000 micros → "-01:00:00"
     let v = decode_interval(-3_600_000_000, 0, 0);
-    assert_eq!(v, serde_json::json!("-1:00:00"));
+    assert_eq!(v, serde_json::json!("-01:00:00"));
 }
 
 #[test]
 fn interval_keeps_fractional_seconds() {
     // 1.5 seconds = 1500000 micros → "00:00:01.5"
     let v = decode_interval(1_500_000, 0, 0);
-    assert_eq!(v, serde_json::json!("0:00:01.5"));
+    assert_eq!(v, serde_json::json!("00:00:01.5"));
 }
 
 #[test]
@@ -2667,10 +2670,12 @@ fn format_date_with_bc_emits_positive_year_plus_bc_for_negative_years() {
 }
 
 #[test]
-fn format_date_with_bc_large_ad_year_keeps_plus_sign() {
+fn format_date_with_bc_large_ad_year_no_plus_sign() {
+    // PostgreSQL's date input parser rejects the `+` prefix, so the lossless
+    // path must emit `10000-01-01` (no `+`), not `+10000-01-01`.
     assert_eq!(
         crate::extract::format_date_with_bc(10000, 1, 1),
-        "+10000-01-01"
+        "10000-01-01"
     );
 }
 
@@ -2716,12 +2721,14 @@ fn pg_date_full_ad_year_remains_unaffected_by_bc_change() {
 fn pg_timestamp_full_bc_year_emits_bc_suffix() {
     use tokio_postgres::types::FromSql;
     // 50 BC 00:00:00 = astronomical year -49 = -748382 days * 86400000000 micros.
+    // PostgreSQL places ` BC` at the END of the timestamp string, not after
+    // the date: `"0050-01-01 00:00:00 BC"`, not `"0050-01-01 BC 00:00:00"`.
     let micros = -748_382_i64 * 86_400_000_000;
     let bytes = micros.to_be_bytes();
     let v = PgTimestampFull::from_sql(&Type::TIMESTAMP, &bytes).unwrap();
     assert_eq!(
         serde_json::Value::from(v),
-        serde_json::json!("0050-01-01 BC 00:00:00")
+        serde_json::json!("0050-01-01 00:00:00 BC")
     );
 }
 
@@ -2729,13 +2736,59 @@ fn pg_timestamp_full_bc_year_emits_bc_suffix() {
 fn pg_timestamptz_full_bc_year_emits_bc_suffix_with_offset() {
     use tokio_postgres::types::FromSql;
     // 50 BC 00:00:00 UTC = same wire as TIMESTAMP.
+    // PostgreSQL places `+00` offset before ` BC`: `"0050-01-01 00:00:00+00 BC"`.
     let micros = -748_382_i64 * 86_400_000_000;
     let bytes = micros.to_be_bytes();
     let v = PgTimestampTzFull::from_sql(&Type::TIMESTAMPTZ, &bytes).unwrap();
     assert_eq!(
         serde_json::Value::from(v),
-        serde_json::json!("0050-01-01 BC 00:00:00+00:00")
+        serde_json::json!("0050-01-01 00:00:00+00:00 BC")
     );
+}
+
+#[test]
+fn pg_timestamptz_full_year_10000_no_plus_sign() {
+    use tokio_postgres::types::FromSql;
+    // PostgreSQL's timestamptz input parser rejects the `+` prefix for years
+    // ≥ 10000, so the lossless path must emit `10000-01-01 00:00:00+00:00`.
+    let micros = 2_921_940_i64 * 86_400_000_000;
+    let bytes = micros.to_be_bytes();
+    let v = PgTimestampTzFull::from_sql(&Type::TIMESTAMPTZ, &bytes).unwrap();
+    assert_eq!(
+        serde_json::Value::from(v),
+        serde_json::json!("10000-01-01 00:00:00+00:00")
+    );
+}
+
+#[test]
+fn format_date_no_bc_ad_year_in_range() {
+    assert_eq!(
+        crate::extract::format_date_no_bc(2026, 11, 29),
+        "2026-11-29"
+    );
+    assert_eq!(crate::extract::format_date_no_bc(1000, 1, 1), "1000-01-01");
+    assert_eq!(crate::extract::format_date_no_bc(999, 1, 1), "0999-01-01");
+    assert_eq!(crate::extract::format_date_no_bc(1, 1, 1), "0001-01-01");
+}
+
+#[test]
+fn format_date_no_bc_large_ad_year_no_plus_sign() {
+    assert_eq!(
+        crate::extract::format_date_no_bc(10000, 1, 1),
+        "10000-01-01"
+    );
+    assert_eq!(
+        crate::extract::format_date_no_bc(5874897, 12, 31),
+        "5874897-12-31"
+    );
+}
+
+#[test]
+fn format_date_no_bc_bc_year_uses_bc_numbering() {
+    // 50 BC = astronomical year -49; 1 BC = astronomical year 0.
+    assert_eq!(crate::extract::format_date_no_bc(-49, 3, 15), "0050-03-15");
+    assert_eq!(crate::extract::format_date_no_bc(0, 1, 1), "0001-01-01");
+    assert_eq!(crate::extract::format_date_no_bc(-4712, 1, 1), "4713-01-01");
 }
 
 // --- #222: Lossless array elements use lossless byte-level decoder ---

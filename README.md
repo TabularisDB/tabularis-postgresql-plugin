@@ -342,14 +342,26 @@ reviewed against. `read_rows` instead returns:
   nonzero)
 - `timestamptz` with the `+00:00` UTC offset (the wire value is UTC)
 - `bytea` base64-encoded in full (not the 10 KB preview)
-- `numeric`, `int8`, `float8`, `bool`, `text`, `uuid`, `json`/`jsonb` exactly
+- `numeric`, `int8`, `float8`, `bool`, `text`, `uuid` exactly
+- `json`/`jsonb` as serialized JSON text (so a scalar JSON string
+  `"\"hello\""` round-trips through `insert_records`, not the bare string
+  `"hello"` the display path returns)
 - `float4`/`float8` `NaN` and `±Infinity` as text strings (`"NaN"`,
   `"Infinity"`, `"-Infinity"` — not `null`, which the display path returns)
 - `date`/`timestamp`/`timestamptz` `infinity`/`-infinity` as text strings (not
   `null`)
+- `date`/`timestamp`/`timestamptz` BC values in PostgreSQL's `"0043-03-15 BC"`
+  / `"0043-03-15 12:30:45 BC"` format (not the `"-0042-03-15"` astronomical
+  form), so they round-trip through `insert_records`
 - `time '24:00:00'` as the text string `"24:00:00"` (not `null`)
 - `money` as a decimal text string (`"123.45"`, not the integer cents the
   display path returns)
+- `interval` without normalization (matching PostgreSQL's `interval_out`):
+  `48 hours` stays `"48:00:00"` (not `"2 days"`), `13 months` stays
+  `"13 mons"` (not `"1 year 1 mons"`)
+- arrays decoded element-by-element through the same lossless decoders, so
+  `float8[]` with `NaN`, `timestamptz[]` with `infinity`, `numeric[]` with
+  wide values, `interval[]` etc. all survive the copy
 - the PostgreSQL type name and OID per column, so the host can plan the
   conversion
 
@@ -384,9 +396,10 @@ the same keys (a row missing a column is an error, not a silent NULL). The
 `bind_pg_value`'s `decode_blob_wire_format`, so a PG→PG copy preserves every
 value — `bytea`, full-precision timestamps, `numeric`, etc.
 
-Arrays, ranges, and composites of temporals stay lossy in this release (they
-delegate to the display path on the read side); the copy acceptance criteria are
-scalar columns.
+Arrays are decoded losslessly element-by-element (each element uses the same
+full-precision decoder as a scalar column). Ranges and composites of
+temporals still delegate to the display path on the read side (lossy); the
+copy acceptance criteria are scalar and array columns.
 
 ## Building from Source
 

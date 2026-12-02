@@ -286,6 +286,14 @@ fn extract_simple_kind_lossless(col_type: &Type, row: &Row, index: usize) -> Jso
         ref t if *t == Type::JSON || *t == Type::JSONB => {
             try_extract::<serde_json::Value>(row, index, |v| JsonValue::String(v.to_string()))
         }
+        // INTERVAL: the display path (`extract_simple_kind`) normalizes months
+        // > 11 into years and hours > 23 into days, matching the old built-in.
+        // The lossless path must NOT normalize — PostgreSQL's `interval_out`
+        // keeps `48 hours` as `48:00:00` (not `2 days`) and `13 months` as
+        // `13 mons` (not `1 year 1 mons`). Without this, a read→insert round-trip
+        // rewrites the value's text form, which changes the result of
+        // `timestamptz + interval` across a DST boundary (#222).
+        ref t if *t == Type::INTERVAL => try_extract::<PgIntervalText>(row, index, JsonValue::from),
         // All other scalar types are already lossless — reuse the display path.
         _ => extract_simple_kind(col_type, row, index),
     }
@@ -1009,7 +1017,7 @@ pub(crate) fn extract_simple_kind_from_bytes(ty: &Type, buf: &[u8]) -> JsonValue
         _ if *ty == Type::TIMETZ => TimeTz::from_sql(ty, buf)
             .map(JsonValue::from)
             .unwrap_or(JsonValue::Null),
-        _ if *ty == Type::INTERVAL => Interval::from_sql(ty, buf)
+        _ if *ty == Type::INTERVAL => PgIntervalText::from_sql(ty, buf)
             .map(JsonValue::from)
             .unwrap_or(JsonValue::Null),
         _ if *ty == Type::JSON || *ty == Type::JSONB => serde_json::Value::from_sql(ty, buf)
@@ -1508,24 +1516,46 @@ pub(crate) fn format_year_chrono(year: i64) -> String {
 }
 
 /// Format a date (year-month-day) with PostgreSQL's BC convention for the
-/// lossless path. For BC years (astronomical year < 0), PostgreSQL emits the
+/// lossless path. For BC years (astronomical year ≤ 0), PostgreSQL emits the
 /// absolute year value zero-padded to 4 digits, followed by ` BC` — e.g.
 /// 50 BC → `"0050-01-01 BC"`, not `"-0049-01-01"`. For AD years the output is
 /// identical to [`format_year_chrono`] with no suffix. `pub(crate)` for direct
 /// unit testing.
 pub(crate) fn format_date_with_bc(year: i64, month: u8, day: u8) -> String {
+    let base = format_date_no_bc(year, month, day);
+    if year <= 0 {
+        format!("{base} BC")
+    } else {
+        base
+    }
+}
+
+/// Format just the date part (year-month-day) without a `BC` suffix, using
+/// PostgreSQL's BC year numbering. Used by [`PgTimestampFull`] and
+/// [`PgTimestampTzFull`], which append ` BC` at the *end* of the full string
+/// (after the time and timezone offset), not after the date — e.g. PostgreSQL
+/// prints a BC timestamp as `"0050-03-15 12:30:45 BC"`, not
+/// `"0050-03-15 BC 12:30:45"`. `pub(crate)` for direct unit testing.
+pub(crate) fn format_date_no_bc(year: i64, month: u8, day: u8) -> String {
     if year < 0 {
         // PostgreSQL uses the BC year number (not the astronomical year):
         // astronomical year -49 = 50 BC. The conversion is BC_year =
         // -(astronomical_year) + 1, since astronomical year 0 = 1 BC.
-        // PostgreSQL zero-pads to 4 digits: 50 BC → "0050-01-01 BC".
         let bc_year = (-(year)) + 1;
-        format!("{bc_year:04}-{month:02}-{day:02} BC")
+        format!("{bc_year:04}-{month:02}-{day:02}")
     } else if year == 0 {
         // Astronomical year 0 = 1 BC in PostgreSQL's convention.
-        format!("0001-{month:02}-{day:02} BC")
+        format!("0001-{month:02}-{day:02}")
     } else {
-        format!("{}-{month:02}-{day:02}", format_year_chrono(year))
+        // AD years: format the year without `format_year_chrono`'s `+` prefix
+        // for years ≥ 10000 — PostgreSQL's date/timestamp input parser rejects
+        // the `+` sign ("time zone displacement out of range"), so the
+        // lossless round-trip path must emit `10000-01-01`, not `+10000-01-01`.
+        if (0..=9999).contains(&year) {
+            format!("{year:04}-{month:02}-{day:02}")
+        } else {
+            format!("{year}-{month:02}-{day:02}")
+        }
     }
 }
 
@@ -1928,9 +1958,12 @@ impl From<PgTimestampFull> for JsonValue {
         if let Some(s) = v.infinity {
             return JsonValue::String(s);
         }
+        // PostgreSQL places ` BC` at the end of the full timestamp string,
+        // not after the date part: `"0050-03-15 12:30:45 BC"`, not
+        // `"0050-03-15 BC 12:30:45"`.
         let mut s = format!(
             "{} {:02}:{:02}:{:02}",
-            format_date_with_bc(v.year, v.month, v.day),
+            format_date_no_bc(v.year, v.month, v.day),
             v.hrs,
             v.mins,
             v.secs
@@ -1940,6 +1973,9 @@ impl From<PgTimestampFull> for JsonValue {
             // Zero-pad to 6 digits first, then trim trailing zeros — see
             // `PgTimeFull::from` for why.
             s.push_str(format!("{:06}", v.microseconds).trim_end_matches('0'));
+        }
+        if v.year <= 0 {
+            s.push_str(" BC");
         }
         JsonValue::String(s)
     }
@@ -2022,17 +2058,29 @@ impl<'a> FromSql<'a> for PgTimestampTzFull {
 
 impl From<PgTimestampTzFull> for JsonValue {
     fn from(v: PgTimestampTzFull) -> Self {
-        let mut s = v.inner.into();
-        // `PgTimestampFull::into` produced `JsonValue::String`. For a normal
-        // timestamp, append the `+00:00` UTC offset. For an infinity
-        // sentinel the string is already "infinity"/"-infinity" — PostgreSQL
-        // emits no timezone suffix for infinite timestamptz, so don't append.
-        if let JsonValue::String(ref mut text) = s {
-            if !text.ends_with("infinity") {
-                text.push_str("+00:00");
-            }
+        // Build directly rather than delegating to `PgTimestampFull::into`:
+        // PostgreSQL places the `+00:00` offset before the ` BC` suffix —
+        // `"0050-03-15 12:30:45+00 BC"`, not `"0050-03-15 12:30:45 BC+00:00"`.
+        if let Some(s) = v.inner.infinity {
+            return JsonValue::String(s);
         }
-        s
+        let mut s = format!(
+            "{} {:02}:{:02}:{:02}",
+            format_date_no_bc(v.inner.year, v.inner.month, v.inner.day),
+            v.inner.hrs,
+            v.inner.mins,
+            v.inner.secs
+        );
+        if v.inner.microseconds > 0 {
+            s.push('.');
+            s.push_str(format!("{:06}", v.inner.microseconds).trim_end_matches('0'));
+        }
+        // `+00:00` UTC offset, then ` BC` suffix for BC years (if any).
+        s.push_str("+00:00");
+        if v.inner.year <= 0 {
+            s.push_str(" BC");
+        }
+        JsonValue::String(s)
     }
 }
 
@@ -2114,13 +2162,13 @@ impl From<TimeTz> for JsonValue {
     }
 }
 
-/// INTERVAL: 8-byte microseconds, 4-byte days, 4-byte months (signed).
-/// The raw wire values are stored as-is — PostgreSQL's `interval_out` never
-/// converts between months, days, and hours. The previous code split months
-/// greater than 11 into years+months and hours greater than 23 into days,
-/// which changed the output (e.g. 48 hours became "2 days", 13 months became
-/// "1 year 1 mons"). PostgreSQL keeps each field independent and formats the
-/// raw values directly. The unit name is "mon"/"mons" (not "month"/"months").
+/// INTERVAL (display path): 8-byte microseconds, 4-byte days, 4-byte months
+/// (signed). Normalizes months > 11 into years+months and hours > 23 into
+/// days+hours, matching the old built-in driver's display behavior. Used by
+/// `extract_simple_kind` (the display path for `execute_query`).
+///
+/// The lossless `read_rows` path uses [`PgIntervalText`] instead, which
+/// preserves the raw wire values without normalization.
 struct Interval {
     months: i32,
     days: i32,
@@ -2149,6 +2197,113 @@ impl<'a> FromSql<'a> for Interval {
 
 impl From<Interval> for JsonValue {
     fn from(v: Interval) -> Self {
+        // Normalize: split months > 11 into years+months, hours > 23 into
+        // days+hours. Matches the old built-in driver's display behavior.
+        let mut months = v.months;
+        let mut days = v.days;
+        let mut micros = v.time_micros;
+
+        let mut years = 0i32;
+        if !(-11..=11).contains(&months) {
+            years = months / 12;
+            months %= 12;
+        }
+
+        let sign = if micros < 0 {
+            micros = -micros;
+            '-'
+        } else {
+            '+'
+        };
+        let mut hrs = micros / (1_000_000 * 60 * 60);
+        micros %= 1_000_000 * 60 * 60;
+        let mins = (micros / (1_000_000 * 60)) as u8;
+        micros %= 1_000_000 * 60;
+        let secs = (micros / 1_000_000) as u8;
+        let micros = (micros % 1_000_000) as u32;
+
+        if !(-23..=23).contains(&hrs) {
+            days += (hrs / 24) as i32;
+            hrs %= 24;
+        }
+
+        let mut s = String::new();
+        if years != 0 {
+            let unit = if years == 1 || years == -1 {
+                "year"
+            } else {
+                "years"
+            };
+            s.push_str(&format!("{} {} ", years, unit));
+        }
+        if months != 0 {
+            let unit = if months == 1 || months == -1 {
+                "month"
+            } else {
+                "months"
+            };
+            s.push_str(&format!("{} {} ", months, unit));
+        }
+        if days != 0 {
+            let unit = if days == 1 || days == -1 {
+                "day"
+            } else {
+                "days"
+            };
+            s.push_str(&format!("{} {} ", days, unit));
+        }
+        if hrs != 0 || mins != 0 || secs != 0 || micros != 0 {
+            if sign != '+' {
+                s.push(sign);
+            }
+            s.push_str(&format!("{:02}:{:02}:{:02}", hrs, mins, secs));
+            if micros != 0 {
+                s.push('.');
+                s.push_str(format!("{:06}", micros).trim_end_matches('0'));
+            }
+        }
+
+        if s.is_empty() {
+            JsonValue::String("00:00:00".to_string())
+        } else {
+            JsonValue::String(s.trim_end().to_string())
+        }
+    }
+}
+
+/// INTERVAL (lossless path): preserves raw months/days/micros without
+/// normalization, matching PostgreSQL's `interval_out`. `48 hours` stays
+/// `"48:00:00"` (not `"2 days"`); `13 months` stays `"13 mons"` (not
+/// `"1 year 1 mons"`). The unit name is `"mon"/"mons"` (PostgreSQL's
+/// `interval_out` convention, not `"month"/"months"`).
+struct PgIntervalText {
+    months: i32,
+    days: i32,
+    time_micros: i64,
+}
+
+impl<'a> FromSql<'a> for PgIntervalText {
+    fn from_sql(_ty: &Type, raw: &[u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        if raw.len() < 16 {
+            return Err(format!("expected 16 bytes for INTERVAL, got {}", raw.len()).into());
+        }
+        let time_micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
+        let days = i32::from_be_bytes(raw[8..12].try_into().unwrap());
+        let months = i32::from_be_bytes(raw[12..16].try_into().unwrap());
+        Ok(Self {
+            months,
+            days,
+            time_micros,
+        })
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::INTERVAL
+    }
+}
+
+impl From<PgIntervalText> for JsonValue {
+    fn from(v: PgIntervalText) -> Self {
         let mut parts: Vec<String> = Vec::new();
 
         if v.months != 0 {
@@ -2181,7 +2336,8 @@ impl From<Interval> for JsonValue {
             if sign == '-' {
                 time_str.push(sign);
             }
-            time_str.push_str(&format!("{}:{:02}:{:02}", hrs, mins, secs));
+            // Zero-pad hours to 2 digits, matching PostgreSQL's interval_out.
+            time_str.push_str(&format!("{:02}:{:02}:{:02}", hrs, mins, secs));
             if micros != 0 {
                 time_str.push('.');
                 time_str.push_str(format!("{:06}", micros).trim_end_matches('0'));
