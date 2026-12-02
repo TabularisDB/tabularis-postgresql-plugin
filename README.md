@@ -351,6 +351,10 @@ Commit or Rollback (tabularis#1745).
 - `get_session_state` reports whether the session holds a transaction. A
   connection is only pinned while its transaction is open, so this is the real
   state.
+- Calls of one session run in the order the plugin received them, even though
+  several workers serve requests: a `release_session` or `rollback_session`
+  sent after a query waits for it, so the query cannot pin a transaction after
+  its session was released.
 - A statement that fails inside the transaction rolls it back, as before, and
   the response reports `in_transaction: false`. This includes statements
   PostgreSQL refuses inside a transaction block, such as `VACUUM` or

@@ -231,6 +231,14 @@ pub fn peek_method(line: &str) -> Option<String> {
     obj.get("method")?.as_str().map(str::to_string)
 }
 
+/// The `session_id` a request's params carry, for keeping the calls of one
+/// session in the order they were read (see [`crate::turns`]).
+pub fn peek_session_id(line: &str) -> Option<String> {
+    let request: Value = serde_json::from_str(line).ok()?;
+    let id = request.get("params")?.get("session_id")?.as_str()?;
+    Some(id.to_string())
+}
+
 pub fn ok_response(id: Value, result: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
