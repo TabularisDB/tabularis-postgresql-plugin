@@ -497,7 +497,7 @@ async fn read_rows_returns_lossless_values_for_table_copy() {
 
 /// A `read_rows` with a `session_id` pages through a server-side cursor inside
 /// a `REPEATABLE READ` snapshot (#214 item 4): page 1 DECLAREs the cursor and
-/// FETCHes the first batch; page 2 FETCHes the next batch from the same cursor
+/// FETCHes the first page; page 2 FETCHes the next page from the same cursor
 /// (linear, one stable order — no `LIMIT/OFFSET` re-read). A row inserted
 /// between page 1 and page 2 is NOT visible to page 2 (the snapshot was taken
 /// at page 1's BEGIN), so rows are not skipped or repeated when the source
@@ -576,7 +576,7 @@ async fn read_rows_session_holds_a_repeatable_read_snapshot_across_pages() {
     .await
     .unwrap();
 
-    // Page 2: same session_id → FETCHes the next batch from the same cursor
+    // Page 2: same session_id → FETCHes the next page from the same cursor
     // (page 2 advances past rows 1-2). Row 3 IS visible (it was in the table
     // before page 1's BEGIN); row 4 is NOT (inserted after the snapshot). A
     // non-snapshot read would see row 4.
@@ -953,6 +953,7 @@ async fn read_rows_session_cursor_bounds_response_by_bytes_for_large_bytea() {
     // picks them up. Assert all 10 ids appear exactly once, in order.
     let mut seen: Vec<i64> = Vec::new();
     let mut page = 1u64;
+    let mut saw_short_page = false;
     loop {
         let mut req = base_req.clone();
         req["page"] = json!(page);
@@ -971,6 +972,15 @@ async fn read_rows_session_cursor_bounds_response_by_bytes_for_large_bytea() {
             !rows.is_empty() || !has_more,
             "page {page}: empty page with has_more=true would loop forever"
         );
+
+        // The byte budget (not the row count) drives paging here: with 10
+        // rows of ~6.7 MB JSON each and a 16 MB budget, each page holds ~2
+        // rows — well under the 1000-row limit. If no page is short, the
+        // budget threshold is not actually firing (e.g. MAX_RESPONSE_BYTES
+        // is usize::MAX).
+        if has_more && rows.len() < 1000 {
+            saw_short_page = true;
+        }
 
         for row in rows {
             let arr = row.as_array().unwrap();
@@ -994,6 +1004,13 @@ async fn read_rows_session_cursor_bounds_response_by_bytes_for_large_bytea() {
             );
         }
     }
+
+    // The byte budget must actually fire — at least one page was short
+    // (fewer rows than the 1000-row limit) with has_more=true.
+    assert!(
+        saw_short_page,
+        "byte budget should cap at least one page below the 1000-row limit"
+    );
 
     // Every row exactly once, in order — MOVE BACKWARD rewound unreturned rows
     // so none were skipped, and the cursor's stable order means no repeats.
@@ -1028,8 +1045,11 @@ async fn read_rows_session_cursor_bounds_response_by_bytes_for_large_bytea() {
 }
 
 /// A single row larger than the byte budget still goes out as one response
-/// (always-at-least-one rule, #215): a 20 MB bytea in a 16 MB budget returns
-/// as one row on its own page, has_more=false.
+/// (always-at-least-one rule, #215): a ~17.3 MB bytea in a 16 MB budget returns
+/// as one row on its own page, has_more=false. The row's JSON (13 MB bytea →
+/// ~17.3 MB base64 + BLOB prefix) exceeds MAX_RESPONSE_BYTES (16 MB), so the
+/// budget check fires — but the `!result_rows.is_empty()` guard ensures the
+/// first row is always included regardless of size.
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
 async fn read_rows_session_cursor_returns_one_oversized_row_alone() {
@@ -1048,12 +1068,14 @@ async fn read_rows_session_cursor_returns_one_oversized_row_alone() {
     );
     let session = format!("copy_{}", uuid::Uuid::new_v4().simple());
 
-    // One 20 MB row — larger than the 16 MB budget.
-    let blob_20mb = "decode(repeat('CD', 10000000), 'hex')".to_string();
+    // 13 MB bytea → ~17.3 MB base64 JSON, exceeding the 16 MB budget. This
+    // exercises the always-at-least-one rule: the first row exceeds the budget
+    // but is still returned (the budget check skips the first row).
+    let blob_oversized = "decode(repeat('CD', 13000000), 'hex')".to_string();
     for stmt in [
         format!("DROP TABLE IF EXISTS {table}"),
         format!("CREATE TABLE {table} (id int primary key, data bytea)"),
-        format!("INSERT INTO {table} (id, data) VALUES (1, {blob_20mb})"),
+        format!("INSERT INTO {table} (id, data) VALUES (1, {blob_oversized})"),
     ] {
         client::execute_typed(&params, &stmt, &[])
             .await
@@ -1087,8 +1109,8 @@ async fn read_rows_session_cursor_returns_one_oversized_row_alone() {
         .as_str()
         .expect("bytea BLOB string");
     assert!(
-        blob_str.starts_with("BLOB:10000000:"),
-        "bytea size header (20 MB = 10000000 bytes): {blob_str}"
+        blob_str.starts_with("BLOB:13000000:"),
+        "bytea size header (13 MB = 13000000 bytes): {blob_str}"
     );
 
     let release_req = json!({

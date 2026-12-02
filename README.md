@@ -351,7 +351,7 @@ READ READ ONLY` transaction on a pinned connection; subsequent pages reuse
 that connection and its snapshot, so rows are not skipped or repeated when the
 source table changes between pages. Release the snapshot with `release_session`
 (ROLLBACK). Without a `session_id`, the read is one-shot and not a snapshot,
-and returns exactly `limit` rows (no byte budget).
+and returns at most `limit` rows (no byte budget).
 
 With a `session_id`, a single response is bounded by a 16 MB byte budget
 (`MAX_RESPONSE_BYTES`): rows are fetched one at a time from the cursor and
