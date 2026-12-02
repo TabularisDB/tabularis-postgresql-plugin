@@ -100,10 +100,11 @@ pub async fn lock(session_id: &str) -> OwnedMutexGuard<Slot> {
 /// slots nothing holds. A slot in use by a run is skipped.
 pub async fn sweep_idle() {
     let mut expired = Vec::new();
+    let mut expired_session_ids = Vec::new();
     {
         let now = Instant::now();
         let mut map = sessions().lock().await;
-        map.retain(|_, slot| {
+        map.retain(|key, slot| {
             let Ok(mut guard) = slot.try_lock() else {
                 return true;
             };
@@ -113,6 +114,7 @@ pub async fn sweep_idle() {
                 .is_some_and(|s| now.duration_since(s.last_used) > MAX_IDLE)
             {
                 expired.extend(guard.take());
+                expired_session_ids.push(key.clone());
             }
             // Only the map holds it and nothing is pinned, so nobody can be waiting on it.
             guard.0.is_some() || Arc::strong_count(slot) > 1
@@ -129,6 +131,10 @@ pub async fn sweep_idle() {
     );
     for client in expired {
         rollback_and_release(client).await;
+    }
+    // Clear the copy-session query tracker for each swept session (#220 item 5).
+    for sid in &expired_session_ids {
+        crate::handlers::copy::clear_copy_session_query(sid);
     }
 }
 
