@@ -381,6 +381,9 @@ pub async fn release_session(id: Value, params: &Value) -> Value {
     match params.get("session_id").and_then(Value::as_str) {
         Some(session_id) => {
             session::release(session_id).await;
+            // Clear the stored copy-session query so a future `read_rows` with
+            // the same session_id DECLAREs a fresh cursor (#220 item 5).
+            crate::handlers::copy::clear_copy_session_query(session_id);
             ok_response(id, json!({ "released": true }))
         }
         None => error_response(id, -32602, "session_id is required"),

@@ -1130,6 +1130,124 @@ async fn read_rows_session_cursor_returns_one_oversized_row_alone() {
     POOLS.lock().unwrap().remove(&key);
 }
 
+/// A full-batch byte-budget cut does not over-rewind (#220 item 1): with
+/// `limit=3` and 10 rows of ~5 MB bytea, the batch `FETCH FORWARD 3` returns
+/// a full 3 rows, the budget hits mid-batch, and `MOVE BACKWARD` must rewind
+/// exactly the unreturned rows — no `+1` over-rewind that would duplicate a
+/// row. Asserts every id appears exactly once across all pages, in order,
+/// with no repeats.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn read_rows_session_cursor_full_batch_budget_cut_no_dupes() {
+    use crate::client;
+    use crate::handlers::copy::read_rows;
+    use crate::handlers::query::release_session;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password())
+        .expect("PG_PLUGIN_TEST_HOST not set — set PG_PLUGIN_TEST_HOST=127.0.0.1 (and optionally PG_PLUGIN_TEST_PORT/USER/DB) to run live tests");
+
+    let table = format!("plugin_test_220_rewind_{}", uuid::Uuid::new_v4().simple());
+    let session = format!("copy_{}", uuid::Uuid::new_v4().simple());
+
+    // 10 rows of ~5 MB bytea. limit=3 → each FETCH returns a full 3-row
+    // batch; the 16 MB budget fits ~2 rows, so the budget hits on the 3rd
+    // row of every page. The rewind must not over-rewind (the +1 is only
+    // correct when the FETCH ran past the cursor end — here it's a full
+    // batch, so no +1).
+    let blob_5mb = "decode(repeat('AB', 5000000), 'hex')".to_string();
+    for stmt in [
+        format!("DROP TABLE IF EXISTS {table}"),
+        format!("CREATE TABLE {table} (id int primary key, data bytea)"),
+        format!(
+            "INSERT INTO {table} (id, data) VALUES \
+             (1, {blob_5mb}), (2, {blob_5mb}), (3, {blob_5mb}), (4, {blob_5mb}), (5, {blob_5mb}), \
+             (6, {blob_5mb}), (7, {blob_5mb}), (8, {blob_5mb}), (9, {blob_5mb}), (10, {blob_5mb})"
+        ),
+    ] {
+        client::execute_typed(&params, &stmt, &[])
+            .await
+            .unwrap_or_else(|e| panic!("setup failed ({stmt}): {e}"));
+    }
+
+    let base_req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        "session_id": session,
+        "query": format!("SELECT id, data FROM {table} ORDER BY id"),
+        // limit=3 → full-batch FETCH; the budget (not the row count) drives paging.
+        "limit": 3,
+    });
+
+    let mut seen: Vec<i64> = Vec::new();
+    let mut page = 1u64;
+    loop {
+        let mut req = base_req.clone();
+        req["page"] = json!(page);
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            read_rows(json!(page), &req),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("read_rows page {page} hung"));
+        assert!(resp.get("error").is_none(), "page {page}: {resp}");
+        let rows = resp["result"]["rows"].as_array().unwrap();
+        let has_more = resp["result"]["has_more"].as_bool().unwrap();
+
+        assert!(
+            !rows.is_empty() || !has_more,
+            "page {page}: empty page with has_more=true would loop forever"
+        );
+
+        for row in rows {
+            let arr = row.as_array().unwrap();
+            seen.push(arr[0].as_i64().unwrap());
+        }
+
+        if !has_more {
+            break;
+        }
+        page += 1;
+        if page > 20 {
+            panic!(
+                "paging did not terminate; seen {} rows: {seen:?}",
+                seen.len()
+            );
+        }
+    }
+
+    // Every row exactly once, in order — no over-rewind duplicates.
+    assert_eq!(seen.len(), 10, "saw 10 rows total (no dupes): {seen:?}");
+    for (i, &id) in seen.iter().enumerate() {
+        assert_eq!(
+            id,
+            (i + 1) as i64,
+            "row {} is id {} (expected {}): out of order or duplicated",
+            i,
+            id,
+            i + 1
+        );
+    }
+
+    let release_req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        "session_id": session,
+    });
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        release_session(json!(99), &release_req),
+    )
+    .await;
+
+    let _ = client::execute_typed(&params, &format!("DROP TABLE IF EXISTS {table}"), &[]).await;
+    let key = connection_key(&params);
+    POOLS.lock().unwrap().remove(&key);
+}
+
 /// `insert_records` with `on_conflict: "skip"` appends `ON CONFLICT DO
 /// NOTHING`: rows that conflict with an existing PK are skipped (not errored),
 /// and the response reports `affected_rows` (inserted) and `skipped` (#214
