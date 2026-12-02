@@ -268,6 +268,7 @@ pub async fn get_column_types_map(
             column_name,
             CASE
                 WHEN data_type = 'USER-DEFINED' THEN udt_name
+                WHEN data_type = 'ARRAY' THEN udt_name
                 ELSE data_type
             END AS resolved_type
         FROM information_schema.columns

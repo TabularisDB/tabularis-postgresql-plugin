@@ -92,10 +92,12 @@ mod bind_pg_value_tests {
     }
 
     #[test]
-    fn json_string_value_does_not_take_native_json_path() {
-        // A JSON *string* (not object/array) still goes through the generic
-        // string cascade even when the column is jsonb — matches the builtin's
-        // "value is neither String nor Null" gate.
+    fn json_string_value_binds_with_jsonb_cast() {
+        // A JSON *string* (not object/array) falls through the native JSON
+        // binding gate (which only handles non-string values) into the string
+        // cascade, where the JSON/JSONB step wraps it in CAST($N AS jsonb)
+        // so PostgreSQL parses it as jsonb instead of storing the literal
+        // text.  (#220 item 4)
         let options = BindOptions {
             column_type: Some("jsonb"),
             enum_type: None,
@@ -103,7 +105,24 @@ mod bind_pg_value_tests {
             hstore_oid: None,
         };
         let bound = bind_pg_value(json!("{\"a\":1}"), 1, &options).unwrap();
-        assert_eq!(bound.sql, "$1");
+        assert_eq!(bound.sql, "CAST($1 AS jsonb)");
+        let (_, pg_type) = bound.param.unwrap();
+        assert_eq!(pg_type, tokio_postgres::types::Type::TEXT);
+    }
+
+    #[test]
+    fn json_string_value_binds_with_json_cast_for_json_column() {
+        // Same path for a `json` column (not jsonb).
+        let options = BindOptions {
+            column_type: Some("json"),
+            enum_type: None,
+            allow_default: false,
+            hstore_oid: None,
+        };
+        let bound = bind_pg_value(json!("\"hello\""), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS json)");
+        let (_, pg_type) = bound.param.unwrap();
+        assert_eq!(pg_type, tokio_postgres::types::Type::TEXT);
     }
 
     #[test]
@@ -593,6 +612,246 @@ mod bind_pg_value_tests {
 
         assert_eq!(bound.sql, "$1");
         assert!(bound.param.is_some());
+    }
+
+    // -- #220 item 4: explicit CAST for types with no text→type assignment cast --
+
+    #[test]
+    fn inet_column_binds_with_explicit_cast() {
+        let options = BindOptions {
+            column_type: Some("inet"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!("192.168.1.1"), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS inet)");
+        let (_, pg_type) = bound.param.unwrap();
+        assert_eq!(pg_type, tokio_postgres::types::Type::TEXT);
+    }
+
+    #[test]
+    fn cidr_column_binds_with_explicit_cast() {
+        let options = BindOptions {
+            column_type: Some("cidr"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!("10.0.0.0/8"), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS cidr)");
+    }
+
+    #[test]
+    fn xml_column_binds_with_explicit_cast() {
+        let options = BindOptions {
+            column_type: Some("xml"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!("<doc/>"), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS xml)");
+    }
+
+    #[test]
+    fn macaddr_column_binds_with_explicit_cast() {
+        let options = BindOptions {
+            column_type: Some("macaddr"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!("08:00:2b:01:02:03"), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS macaddr)");
+    }
+
+    #[test]
+    fn tsvector_column_binds_with_explicit_cast() {
+        let options = BindOptions {
+            column_type: Some("tsvector"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!("fat cat"), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS tsvector)");
+    }
+
+    #[test]
+    fn range_types_bind_with_explicit_cast() {
+        for (ty, cast) in [
+            ("int4range", "int4range"),
+            ("int8range", "int8range"),
+            ("numrange", "numrange"),
+            ("tsrange", "tsrange"),
+            ("tstzrange", "tstzrange"),
+            ("daterange", "daterange"),
+        ] {
+            let options = BindOptions {
+                column_type: Some(ty),
+                ..Default::default()
+            };
+            let bound = bind_pg_value(json!("[1,10)"), 1, &options).unwrap();
+            assert_eq!(bound.sql, format!("CAST($1 AS {cast})"), "type: {ty}");
+        }
+    }
+
+    #[test]
+    fn geometric_types_bind_with_explicit_cast() {
+        for (ty, cast) in [
+            ("point", "point"),
+            ("path", "path"),
+            ("lseg", "lseg"),
+            ("box", "box"),
+            ("polygon", "polygon"),
+            ("circle", "circle"),
+            ("line", "line"),
+        ] {
+            let options = BindOptions {
+                column_type: Some(ty),
+                ..Default::default()
+            };
+            let bound = bind_pg_value(json!("(1,2)"), 1, &options).unwrap();
+            assert_eq!(bound.sql, format!("CAST($1 AS {cast})"), "type: {ty}");
+        }
+    }
+
+    #[test]
+    fn bit_types_bind_with_explicit_cast() {
+        let options = BindOptions {
+            column_type: Some("bit"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!("10101"), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS bit)");
+    }
+
+    #[test]
+    fn varbit_column_binds_with_explicit_cast() {
+        let options = BindOptions {
+            column_type: Some("varbit"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!("10101"), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS varbit)");
+    }
+
+    // -- Array types needing explicit CAST (udt_name with leading `_`) --
+
+    #[test]
+    fn inet_array_column_binds_with_explicit_cast() {
+        // After get_column_types_map returns udt_name for arrays, an inet[]
+        // column has base_type "_INET" — type_needing_explicit_cast maps the
+        // _inet element to "inet", then array_cast_type appends "[]".
+        let options = BindOptions {
+            column_type: Some("_inet"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!("{192.168.1.1,10.0.0.1}"), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS inet[])");
+        let (_, pg_type) = bound.param.unwrap();
+        assert_eq!(pg_type, tokio_postgres::types::Type::TEXT);
+    }
+
+    #[test]
+    fn tstzrange_array_column_binds_with_explicit_cast() {
+        let options = BindOptions {
+            column_type: Some("_tstzrange"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(json!(r#"{"[2020-01-01,2020-12-31)"}"#), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS tstzrange[])");
+    }
+
+    // -- #220 item 4: BLOB decoder guard --
+
+    #[test]
+    fn blob_wire_format_not_decoded_for_text_column() {
+        // A string matching the BLOB wire format targeting a text column must
+        // be treated as a literal text value, not decoded as bytea.
+        let options = BindOptions {
+            column_type: Some("text"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(
+            json!("BLOB:4:application/octet-stream:yv66vg=="),
+            1,
+            &options,
+        )
+        .unwrap();
+        // Falls through to the plain TEXT fallback — not decoded as bytea.
+        assert_eq!(bound.sql, "$1");
+        let (_, pg_type) = bound.param.unwrap();
+        assert_eq!(pg_type, tokio_postgres::types::Type::TEXT);
+    }
+
+    #[test]
+    fn blob_wire_format_still_decoded_for_bytea_column() {
+        // The guard must still allow bytea columns to decode blob wire format.
+        let options = BindOptions {
+            column_type: Some("bytea"),
+            ..Default::default()
+        };
+        let bound = bind_pg_value(
+            json!("BLOB:4:application/octet-stream:yv66vg=="),
+            1,
+            &options,
+        )
+        .unwrap();
+        assert_eq!(bound.sql, "$1");
+        let (_, pg_type) = bound.param.unwrap();
+        assert_eq!(pg_type, tokio_postgres::types::Type::BYTEA);
+    }
+
+    #[test]
+    fn blob_wire_format_still_decoded_when_column_type_unknown() {
+        // Unknown column type (None) still allows blob decoding.
+        let bound = bind_pg_value(
+            json!("BLOB:4:application/octet-stream:yv66vg=="),
+            1,
+            &BindOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(bound.sql, "$1");
+        let (_, pg_type) = bound.param.unwrap();
+        assert_eq!(pg_type, tokio_postgres::types::Type::BYTEA);
+    }
+
+    // -- #220 item 7a: error messages must not contain the bound value --
+
+    #[test]
+    fn boolean_error_message_does_not_leak_value() {
+        let options = BindOptions {
+            column_type: Some("boolean"),
+            ..Default::default()
+        };
+        let err = bind_pg_value(json!("secret_value"), 1, &options).unwrap_err();
+        assert!(!err.contains("secret_value"));
+        assert!(err.contains("boolean"));
+    }
+
+    #[test]
+    fn integer_error_message_does_not_leak_value() {
+        let options = BindOptions {
+            column_type: Some("integer"),
+            ..Default::default()
+        };
+        let err = bind_pg_value(json!("secret_value"), 1, &options).unwrap_err();
+        assert!(!err.contains("secret_value"));
+        assert!(err.contains("integer"));
+    }
+
+    #[test]
+    fn numeric_error_message_does_not_leak_value() {
+        let options = BindOptions {
+            column_type: Some("numeric"),
+            ..Default::default()
+        };
+        let err = bind_pg_value(json!("secret_value"), 1, &options).unwrap_err();
+        assert!(!err.contains("secret_value"));
+        assert!(err.contains("numeric"));
+    }
+
+    #[test]
+    fn float_error_message_does_not_leak_value() {
+        let options = BindOptions {
+            column_type: Some("double precision"),
+            ..Default::default()
+        };
+        let err = bind_pg_value(json!("secret_value"), 1, &options).unwrap_err();
+        assert!(!err.contains("secret_value"));
+        assert!(err.contains("float"));
     }
 }
 

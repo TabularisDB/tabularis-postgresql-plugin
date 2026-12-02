@@ -11,10 +11,10 @@
 
 use crate::extract::{
     ArrayValue, BitOrVarBit, Cid, Circle, CompositeValue, EnumLabel, GtsVector, JsonPath, Line,
-    Lseg, MacAddr8, Money, MultirangeValue, Path, PgBox, PgBrinBloomSummary, PgDependencies,
-    PgHalfVector, PgLsn, PgMcvList, PgNdistinct, PgNodeTree, PgNumeric, PgSparseVector, PgVector,
-    Point, Polygon, RefCursor, RegClass, RegProc, RegType, Tid, TsQuery, TsVector,
-    TxidSnapshotOrPgSnapshot, Xid, Xid8, Xml,
+    Lseg, MacAddr8, Money, MultirangeValue, Path, PgBox, PgBrinBloomSummary, PgDateFull,
+    PgDependencies, PgHalfVector, PgLsn, PgMcvList, PgMoneyText, PgNdistinct, PgNodeTree,
+    PgNumeric, PgSparseVector, PgVector, Point, Polygon, RefCursor, RegClass, RegProc, RegType,
+    Tid, TsQuery, TsVector, TxidSnapshotOrPgSnapshot, Xid, Xid8, Xml,
 };
 use std::collections::HashMap;
 use tokio_postgres::types::{Field, FromSql, Kind, Type};
@@ -2335,31 +2335,33 @@ fn pg_timestamptz_full_omits_fraction_when_zero_but_keeps_offset() {
 }
 
 #[test]
-fn pg_timestamp_full_rejects_infinity_sentinel() {
+fn pg_timestamp_full_decodes_infinity_sentinel_as_text() {
     use tokio_postgres::types::FromSql;
-    assert!(
-        crate::extract::PgTimestampFull::from_sql(&Type::TIMESTAMP, &i64::MAX.to_be_bytes())
-            .is_err()
-    );
-    assert!(
-        crate::extract::PgTimestampFull::from_sql(&Type::TIMESTAMP, &i64::MIN.to_be_bytes())
-            .is_err()
-    );
+    // The lossless path returns the text "infinity"/"-infinity" for the
+    // i64::MAX / i64::MIN sentinels (the display path rejects them → null).
+    let v = crate::extract::PgTimestampFull::from_sql(&Type::TIMESTAMP, &i64::MAX.to_be_bytes())
+        .unwrap();
+    assert_eq!(serde_json::Value::from(v), serde_json::json!("infinity"));
+
+    let v = crate::extract::PgTimestampFull::from_sql(&Type::TIMESTAMP, &i64::MIN.to_be_bytes())
+        .unwrap();
+    assert_eq!(serde_json::Value::from(v), serde_json::json!("-infinity"));
 }
 
 #[test]
-fn pg_timestamptz_full_rejects_infinity_sentinel() {
+fn pg_timestamptz_full_decodes_infinity_sentinel_as_text_no_offset() {
     use tokio_postgres::types::FromSql;
-    assert!(crate::extract::PgTimestampTzFull::from_sql(
-        &Type::TIMESTAMPTZ,
-        &i64::MAX.to_be_bytes()
-    )
-    .is_err());
-    assert!(crate::extract::PgTimestampTzFull::from_sql(
-        &Type::TIMESTAMPTZ,
-        &i64::MIN.to_be_bytes()
-    )
-    .is_err());
+    // TIMESTAMPTZ infinity: PostgreSQL emits no timezone suffix for infinite
+    // values, so the +00:00 offset must NOT be appended.
+    let v =
+        crate::extract::PgTimestampTzFull::from_sql(&Type::TIMESTAMPTZ, &i64::MAX.to_be_bytes())
+            .unwrap();
+    assert_eq!(serde_json::Value::from(v), serde_json::json!("infinity"));
+
+    let v =
+        crate::extract::PgTimestampTzFull::from_sql(&Type::TIMESTAMPTZ, &i64::MIN.to_be_bytes())
+            .unwrap();
+    assert_eq!(serde_json::Value::from(v), serde_json::json!("-infinity"));
 }
 
 #[test]
@@ -2372,4 +2374,100 @@ fn pg_timestamp_full_year_10000_keeps_plus_sign() {
         serde_json::Value::from(t),
         serde_json::json!("+10000-01-01 00:00:00")
     );
+}
+
+// --- #220 items 2a/2b/2c/3: lossless overrides for special values -----------
+
+// Item 2a: FLOAT4/FLOAT8 NaN/Infinity → text string (not null)
+
+#[test]
+fn pg_date_full_accepts_only_the_date_type() {
+    assert!(PgDateFull::accepts(&Type::DATE));
+    assert!(!PgDateFull::accepts(&Type::TIMESTAMP));
+    assert!(!PgDateFull::accepts(&Type::TIMESTAMPTZ));
+}
+
+#[test]
+fn pg_date_full_decodes_infinity_sentinel_as_text() {
+    use tokio_postgres::types::FromSql;
+    let v = PgDateFull::from_sql(&Type::DATE, &i32::MAX.to_be_bytes()).unwrap();
+    assert_eq!(serde_json::Value::from(v), serde_json::json!("infinity"));
+}
+
+#[test]
+fn pg_date_full_decodes_negative_infinity_sentinel_as_text() {
+    use tokio_postgres::types::FromSql;
+    let v = PgDateFull::from_sql(&Type::DATE, &i32::MIN.to_be_bytes()).unwrap();
+    assert_eq!(serde_json::Value::from(v), serde_json::json!("-infinity"));
+}
+
+#[test]
+fn pg_date_full_decodes_a_normal_date() {
+    use tokio_postgres::types::FromSql;
+    // 2026-11-29 is 9829 days after 2000-01-01.
+    let bytes = 9_829_i32.to_be_bytes();
+    let v = PgDateFull::from_sql(&Type::DATE, &bytes).unwrap();
+    assert_eq!(serde_json::Value::from(v), serde_json::json!("2026-11-29"));
+}
+
+// Item 2c: TIME 24:00:00 → text string (not null)
+
+#[test]
+fn pg_time_full_accepts_24_hours() {
+    use tokio_postgres::types::FromSql;
+    // 86_400_000_000 µs = 24:00:00. The display `PgTime` rejects this (exclusive
+    // upper bound → null); the lossless `PgTimeFull` accepts it (inclusive).
+    let bytes = 86_400_000_000_i64.to_be_bytes();
+    let t = crate::extract::PgTimeFull::from_sql(&Type::TIME, &bytes).unwrap();
+    assert_eq!(serde_json::Value::from(t), serde_json::json!("24:00:00"));
+}
+
+// Item 3: MONEY → text string (cents formatted as decimal)
+
+#[test]
+fn pg_money_text_accepts_only_the_money_type() {
+    assert!(PgMoneyText::accepts(&Type::MONEY));
+    assert!(!PgMoneyText::accepts(&Type::INT8));
+    assert!(!PgMoneyText::accepts(&Type::NUMERIC));
+}
+
+#[test]
+fn pg_money_text_formats_positive_cents_as_decimal() {
+    use tokio_postgres::types::FromSql;
+    // 12345 cents = $123.45
+    let bytes = 12_345_i64.to_be_bytes();
+    let v = PgMoneyText::from_sql(&Type::MONEY, &bytes).unwrap();
+    assert_eq!(serde_json::Value::from(v), serde_json::json!("123.45"));
+}
+
+#[test]
+fn pg_money_text_formats_negative_cents_as_decimal() {
+    use tokio_postgres::types::FromSql;
+    // -3 cents = -$0.03
+    let bytes = (-3_i64).to_be_bytes();
+    let v = PgMoneyText::from_sql(&Type::MONEY, &bytes).unwrap();
+    assert_eq!(serde_json::Value::from(v), serde_json::json!("-0.03"));
+}
+
+#[test]
+fn pg_money_text_formats_zero_cents_as_decimal() {
+    use tokio_postgres::types::FromSql;
+    let bytes = 0_i64.to_be_bytes();
+    let v = PgMoneyText::from_sql(&Type::MONEY, &bytes).unwrap();
+    assert_eq!(serde_json::Value::from(v), serde_json::json!("0.00"));
+}
+
+#[test]
+fn pg_money_text_formats_single_digit_cents_with_zero_padding() {
+    use tokio_postgres::types::FromSql;
+    // 105 cents = $1.05 (not $1.5)
+    let bytes = 105_i64.to_be_bytes();
+    let v = PgMoneyText::from_sql(&Type::MONEY, &bytes).unwrap();
+    assert_eq!(serde_json::Value::from(v), serde_json::json!("1.05"));
+}
+
+#[test]
+fn pg_money_text_rejects_truncated_wire() {
+    use tokio_postgres::types::FromSql;
+    assert!(PgMoneyText::from_sql(&Type::MONEY, &[0; 4]).is_err());
 }
