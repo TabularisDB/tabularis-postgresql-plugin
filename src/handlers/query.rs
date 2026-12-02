@@ -22,24 +22,19 @@ pub async fn execute_query(id: Value, params: &Value) -> Value {
         .map(|v| v as u32);
     let page = params.get("page").and_then(Value::as_u64).unwrap_or(1) as u32;
     let schema = params.get("schema").and_then(Value::as_str);
-    let session_id = params.get("session_id").and_then(Value::as_str);
+    if manual_commit_without_session(params) {
+        return error_response(id, -32602, MANUAL_COMMIT_NEEDS_SESSION);
+    }
+    let session = TabSession::from_params(params);
 
     // One statement at a time is how a transaction is actually driven -
     // BEGIN, the changes, a verifying SELECT, COMMIT - so this path needs
     // the same pinning as a batch. Implemented as a one-statement batch so
     // there is a single session code path.
-    if session_id.is_some() {
+    if session.is_some() {
         let queries = [query.to_string()];
-        return match run_batch_in_session(
-            &conn_params,
-            &queries,
-            limit,
-            page,
-            schema,
-            session_id,
-            &id,
-        )
-        .await
+        return match run_batch_in_session(&conn_params, &queries, limit, page, schema, session, &id)
+            .await
         {
             Ok((mut results, in_transaction)) => {
                 let statement = results.pop().unwrap_or(Value::Null);
@@ -88,12 +83,15 @@ pub async fn execute_query_batch(id: Value, params: &Value) -> Value {
     // The host sends the editor tab's id. A batch that leaves a transaction
     // open keeps its connection under this key so the next batch from the
     // same tab continues that transaction.
-    let session_id = params.get("session_id").and_then(Value::as_str);
+    if manual_commit_without_session(params) {
+        return error_response(id, -32602, MANUAL_COMMIT_NEEDS_SESSION);
+    }
+    let session = TabSession::from_params(params);
 
-    match run_batch_in_session(&conn_params, &queries, limit, page, schema, session_id, &id).await {
+    match run_batch_in_session(&conn_params, &queries, limit, page, schema, session, &id).await {
         // Only a session-aware call gets the richer shape; a host that did
         // not send a session_id still receives the bare array it expects.
-        Ok((results, in_transaction)) => match session_id {
+        Ok((results, in_transaction)) => match session {
             Some(_) => ok_response(
                 id,
                 json!({ "results": results, "in_transaction": in_transaction }),
@@ -121,12 +119,12 @@ async fn run_batch_in_session(
     limit: Option<u32>,
     page: u32,
     schema: Option<&str>,
-    session_id: Option<&str>,
+    session: Option<TabSession<'_>>,
     request_id: &Value,
 ) -> Result<(Vec<Value>, bool), String> {
     // Held for the whole run, so an overlapping call for the same session waits its turn.
-    let mut slot = match session_id {
-        Some(sid) => Some(session::lock(sid).await),
+    let mut slot = match session {
+        Some(tab) => Some(session::lock(tab.id).await),
         None => None,
     };
     let pinned = slot.as_mut().and_then(|s| s.take());
@@ -168,8 +166,18 @@ async fn run_batch_in_session(
     // ahead of the first statement, or with it (see `with_search_path`).
     let mut pending_search_path = schema.filter(|_| !reused);
 
+    // Manual commit: every statement joins the session's transaction, so one
+    // starts before any statement that finds none open. That is checked per
+    // statement: a failing statement or a typed COMMIT ends the transaction
+    // mid-batch, and the statements after it must not run in autocommit.
+    let manual_commit = session.is_some_and(|tab| tab.manual_commit);
+
     let mut results: Vec<Value> = Vec::new();
     for query in queries {
+        if starts_manual_transaction(manual_commit, in_transaction, query) {
+            begin_manual_transaction(&pg_client, conn_params, pending_search_path.take()).await?;
+            in_transaction = true;
+        }
         let start = Instant::now();
 
         let search_path_with_query = match pending_search_path.take() {
@@ -373,6 +381,100 @@ async fn run_batch_in_session(
     }
 
     Ok((results, in_transaction))
+}
+
+/// The editor tab a run belongs to (`session_id`), and whether it runs in
+/// Manual commit (`manual_commit`), where every statement joins the
+/// session's transaction until the host commits or rolls it back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TabSession<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) manual_commit: bool,
+}
+
+impl<'a> TabSession<'a> {
+    fn from_params(params: &'a Value) -> Option<Self> {
+        let id = params.get("session_id").and_then(Value::as_str)?;
+        let manual_commit = params
+            .get("manual_commit")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Some(Self { id, manual_commit })
+    }
+}
+
+/// Whether a Manual commit run must start the session's transaction before
+/// `query`: none is open, and `query` does not open one itself, which keeps a
+/// typed `BEGIN ISOLATION LEVEL SERIALIZABLE` in effect.
+fn starts_manual_transaction(manual_commit: bool, in_transaction: bool, query: &str) -> bool {
+    manual_commit && !in_transaction && transaction_effect(query) != TransactionEffect::Opens
+}
+
+/// Start a Manual commit transaction, with the run's `search_path` if it has
+/// not been applied yet. On a direct connection the path is a session
+/// setting set before `BEGIN`; on a transaction-mode pooler a statement
+/// outside the transaction may reach another backend, so it is set inside it
+/// with `SET LOCAL`.
+async fn begin_manual_transaction(
+    pg_client: &PgClient,
+    conn_params: &ConnectionParams,
+    search_path: Option<&str>,
+) -> Result<(), String> {
+    let pooler = conn_params.is_transaction_pooler();
+    if let Some(schema) = search_path.filter(|_| !pooler) {
+        apply_search_path(pg_client, schema).await?;
+    }
+    pg_client.batch_execute("BEGIN").await.map_err(|e| {
+        format!(
+            "Failed to start the transaction: {}",
+            client::format_pg_error(&e)
+        )
+    })?;
+    if let Some(schema) = search_path.filter(|_| pooler) {
+        apply_search_path_local(pg_client, schema).await?;
+    }
+    Ok(())
+}
+
+/// A Manual commit request without a `session_id` would run in autocommit
+/// while the editor offers Rollback: refused instead.
+fn manual_commit_without_session(params: &Value) -> bool {
+    params.get("manual_commit").and_then(Value::as_bool) == Some(true)
+        && params.get("session_id").and_then(Value::as_str).is_none()
+}
+
+const MANUAL_COMMIT_NEEDS_SESSION: &str = "manual_commit requires a session_id";
+
+/// Commit the session's transaction and release its connection, for the
+/// editor's Commit button (`manual_commit`).
+pub async fn commit_session(id: Value, params: &Value) -> Value {
+    end_session_transaction(id, params, "COMMIT").await
+}
+
+/// Roll back the session's transaction and release its connection, for the
+/// editor's Rollback button (`manual_commit`).
+pub async fn rollback_session(id: Value, params: &Value) -> Value {
+    end_session_transaction(id, params, "ROLLBACK").await
+}
+
+async fn end_session_transaction(id: Value, params: &Value, statement: &str) -> Value {
+    let Some(session_id) = params.get("session_id").and_then(Value::as_str) else {
+        return error_response(id, -32602, "session_id is required");
+    };
+    match session::end_transaction(session_id, statement).await {
+        Ok(()) => ok_response(id, json!({ "in_transaction": false })),
+        Err(e) => error_response(id, -32603, &e),
+    }
+}
+
+/// The session's real transaction state, read by the host after a failed or
+/// cancelled run and after a failed commit.
+pub async fn get_session_state(id: Value, params: &Value) -> Value {
+    let Some(session_id) = params.get("session_id").and_then(Value::as_str) else {
+        return error_response(id, -32602, "session_id is required");
+    };
+    let in_transaction = session::in_transaction(session_id).await;
+    ok_response(id, json!({ "in_transaction": in_transaction }))
 }
 
 /// Roll back and release the connection pinned to a session. Called when

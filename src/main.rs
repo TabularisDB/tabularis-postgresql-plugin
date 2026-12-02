@@ -52,7 +52,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::time::{interval, Instant};
 
-use postgresql_plugin::rpc::peek_method;
+use postgresql_plugin::rpc::{peek_method, peek_session_id};
+use postgresql_plugin::turns::{self, Turn};
+
+/// A line read from stdin, with its session's turn when it carries a
+/// `session_id` (see `postgresql_plugin::turns`).
+struct Request {
+    line: String,
+    turn: Option<Turn>,
+}
 
 const WORKER_POOL_SIZE: usize = 4;
 
@@ -139,11 +147,11 @@ async fn main() {
     // Three lanes (#167): general, lifecycle, cancel. Each has its own queue
     // so a slow general query can't block a health check, and a `cancel`
     // (the relief valve) can't queue behind the stuck workers it relieves.
-    let (req_tx, req_rx) = mpsc::channel::<String>(REQUEST_QUEUE_CAPACITY);
+    let (req_tx, req_rx) = mpsc::channel::<Request>(REQUEST_QUEUE_CAPACITY);
     let req_rx = Arc::new(Mutex::new(req_rx));
-    let (lifecycle_tx, lifecycle_rx) = mpsc::channel::<String>(LIFECYCLE_QUEUE_CAPACITY);
+    let (lifecycle_tx, lifecycle_rx) = mpsc::channel::<Request>(LIFECYCLE_QUEUE_CAPACITY);
     let lifecycle_rx = Arc::new(Mutex::new(lifecycle_rx));
-    let (cancel_tx, cancel_rx) = mpsc::channel::<String>(CANCEL_QUEUE_CAPACITY);
+    let (cancel_tx, cancel_rx) = mpsc::channel::<Request>(CANCEL_QUEUE_CAPACITY);
     let cancel_rx = Arc::new(Mutex::new(cancel_rx));
 
     let (resp_tx, resp_rx) = mpsc::unbounded_channel::<String>();
@@ -246,9 +254,9 @@ enum Lane {
 }
 
 async fn run_reader(
-    req_tx: mpsc::Sender<String>,
-    lifecycle_tx: mpsc::Sender<String>,
-    cancel_tx: mpsc::Sender<String>,
+    req_tx: mpsc::Sender<Request>,
+    lifecycle_tx: mpsc::Sender<Request>,
+    cancel_tx: mpsc::Sender<Request>,
 ) {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
 
@@ -272,17 +280,27 @@ async fn run_reader(
         // general workers (#167). `peek_method` is a routing hint; it returns
         // None for unparseable/non-object lines, which route to the general
         // lane where `handle_line` surfaces the proper error response.
-        let tx = match lane_for(peek_method(trimmed).as_deref()) {
+        let lane = lane_for(peek_method(trimmed).as_deref());
+        let tx = match lane {
             Lane::General => &req_tx,
             Lane::Lifecycle => &lifecycle_tx,
             Lane::Cancel => &cancel_tx,
+        };
+        // Issued here, in reading order, before a worker can take the call.
+        let turn = match lane {
+            Lane::General => peek_session_id(trimmed).map(|id| turns::issue(&id)),
+            Lane::Lifecycle | Lane::Cancel => None,
+        };
+        let request = Request {
+            line: trimmed.to_string(),
+            turn,
         };
 
         // Blocks when the lane's queue is full, applying backpressure to
         // reading. A full general queue pauses reading (the original
         // behavior); a full lifecycle/cancel queue is unlikely (low-volume)
         // but bounded the same way.
-        if tx.send(trimmed.to_string()).await.is_err() {
+        if tx.send(request).await.is_err() {
             break;
         }
     }
@@ -298,15 +316,20 @@ async fn run_reader(
 /// doc and `cancel::cancel`'s doc. The "server ignores `pg_cancel_backend`"
 /// gap is left as a documented pre-existing limit (matching the builtin).
 async fn run_worker(
-    req_rx: Arc<Mutex<mpsc::Receiver<String>>>,
+    req_rx: Arc<Mutex<mpsc::Receiver<Request>>>,
     resp_tx: mpsc::UnboundedSender<String>,
 ) {
     loop {
-        let line = {
+        let request = {
             let mut rx = req_rx.lock().await;
             rx.recv().await
         };
-        let Some(line) = line else { break };
+        let Some(Request { line, turn }) = request else {
+            break;
+        };
+        if let Some(turn) = &turn {
+            turn.wait().await;
+        }
 
         // `handle_line` returns `None` for a JSON-RPC notification (a request
         // with no top-level `id` field, e.g. the host's `cancel` notification

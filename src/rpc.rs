@@ -143,6 +143,10 @@ pub async fn handle_line(line: &str) -> Option<Value> {
         }
         "execute_query_batch" => handlers::query::execute_query_batch(id, &params).await,
         "release_session" => handlers::query::release_session(id, &params).await,
+        // Manual commit (`capabilities.manual_commit`).
+        "commit_session" => handlers::query::commit_session(id, &params).await,
+        "rollback_session" => handlers::query::rollback_session(id, &params).await,
+        "get_session_state" => handlers::query::get_session_state(id, &params).await,
         "explain_query" => handlers::query::explain_query(id, &params).await,
         // Lossless, optionally-snapshot read for host-driven table-to-table
         // copy (#207). Gated by the `table_copy` capability on the host side.
@@ -225,6 +229,14 @@ pub fn peek_method(line: &str) -> Option<String> {
     let request: Value = serde_json::from_str(line).ok()?;
     let obj = request.as_object()?;
     obj.get("method")?.as_str().map(str::to_string)
+}
+
+/// The `session_id` a request's params carry, for keeping the calls of one
+/// session in the order they were read (see [`crate::turns`]).
+pub fn peek_session_id(line: &str) -> Option<String> {
+    let request: Value = serde_json::from_str(line).ok()?;
+    let id = request.get("params")?.get("session_id")?.as_str()?;
+    Some(id.to_string())
 }
 
 pub fn ok_response(id: Value, result: Value) -> Value {

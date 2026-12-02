@@ -12,10 +12,10 @@
 
 use super::{
     build_search_path_sql, error_aborts_open_txn_inner, in_transaction_after_outcome,
-    raw_explain_output, reads_only, returns_result_set, sets_session_local_state,
-    should_short_circuit_on_prepare_err, strip_leading_sql_comments,
-    supports_trailing_limit_clause, transaction_effect, travels_with_search_path,
-    TransactionEffect, PREPEND_SEARCH_PATH_SQL,
+    manual_commit_without_session, raw_explain_output, reads_only, returns_result_set,
+    sets_session_local_state, should_short_circuit_on_prepare_err, starts_manual_transaction,
+    strip_leading_sql_comments, supports_trailing_limit_clause, transaction_effect,
+    travels_with_search_path, TabSession, TransactionEffect, PREPEND_SEARCH_PATH_SQL,
 };
 use crate::models::ConnectionParams;
 
@@ -911,4 +911,61 @@ fn strip_leading_sql_comments_ends_a_line_comment_at_a_carriage_return() {
     assert_eq!(strip_leading_sql_comments("-- x\rSELECT 1"), "SELECT 1");
     assert_eq!(strip_leading_sql_comments("-- x\r\nSELECT 1"), "SELECT 1");
     assert!(returns_result_set("-- x\rSELECT 1"));
+}
+
+#[test]
+fn a_manual_commit_run_starts_the_transaction_only_when_none_is_open() {
+    let update = "UPDATE t SET a = 1";
+    assert!(starts_manual_transaction(true, false, update));
+    assert!(
+        !starts_manual_transaction(true, true, update),
+        "the pinned transaction continues"
+    );
+    assert!(
+        !starts_manual_transaction(false, false, update),
+        "auto-commit is unchanged"
+    );
+}
+
+#[test]
+fn a_typed_begin_opens_the_manual_commit_transaction_itself() {
+    // Starting one first would turn this BEGIN into a no-op and lose its isolation level.
+    assert!(!starts_manual_transaction(
+        true,
+        false,
+        "BEGIN ISOLATION LEVEL SERIALIZABLE"
+    ));
+    assert!(starts_manual_transaction(true, false, "COMMIT"));
+}
+
+#[test]
+fn manual_commit_needs_a_session() {
+    assert!(manual_commit_without_session(
+        &serde_json::json!({"query": "UPDATE t SET a = 1", "manual_commit": true})
+    ));
+    assert!(!manual_commit_without_session(
+        &serde_json::json!({"session_id": "tab", "manual_commit": true})
+    ));
+    assert!(!manual_commit_without_session(
+        &serde_json::json!({"query": "SELECT 1"})
+    ));
+}
+
+#[test]
+fn tab_session_reads_the_manual_commit_flag() {
+    let params = serde_json::json!({"session_id": "tab", "manual_commit": true});
+    assert_eq!(
+        TabSession::from_params(&params),
+        Some(TabSession {
+            id: "tab",
+            manual_commit: true
+        })
+    );
+    // Hosts without the capability send no flag: auto-commit.
+    let params = serde_json::json!({"session_id": "tab"});
+    assert_eq!(
+        TabSession::from_params(&params).map(|s| s.manual_commit),
+        Some(false)
+    );
+    assert_eq!(TabSession::from_params(&serde_json::json!({})), None);
 }
