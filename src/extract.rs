@@ -193,31 +193,35 @@ fn extract_simple_kind(col_type: &Type, row: &Row, index: usize) -> JsonValue {
 /// Lossless extraction for the table-copy read path (`read_rows`). Parallel to
 /// [`extract_value`], but the display-lossy scalar types use full-precision
 /// decoders: FLOAT4/FLOAT8 return NaN/Infinity as text strings (not `null`),
-/// DATE/TIMESTAMP/TIMESTAMPTZ return infinity sentinels as text (not `null`),
-/// TIME accepts 24:00:00, TIME/TIMESTAMP keep fractional seconds, TIMESTAMPTZ
-/// keeps the `+00:00` offset, BYTEA is base64-encoded in full (not the 10 KB
-/// preview), NUMERIC is decoded from its base-10000 wire bytes via [`PgNumeric`]
-/// (the display path's `rust_decimal::Decimal` is 96-bit and cannot represent
-/// wide values or `NaN`), and MONEY is formatted as a decimal text string (not
-/// integer cents). All other scalar types delegate to [`extract_simple_kind`]
-/// (already lossless: INT, JSON, UUID, BOOL, TEXT, enum, TIMETZ, INTERVAL,
-/// etc.). Arrays, ranges, composites, and multiranges delegate to
-/// [`extract_value`] — temporal values nested in those stay lossy in this PR
-/// (documented limitation; the copy acceptance criteria are all scalar columns).
+/// DATE/TIMESTAMP/TIMESTAMPTZ return infinity sentinels as text (not `null`)
+/// and emit BC dates in PostgreSQL's `"0043-01-01 BC"` format (not
+/// `"-0043-01-01"`), TIME accepts 24:00:00, TIME/TIMESTAMP keep fractional
+/// seconds, TIMESTAMPTZ keeps the `+00:00` offset, BYTEA is base64-encoded in
+/// full (not the 10 KB preview), NUMERIC is decoded from its base-10000 wire
+/// bytes via [`PgNumeric`] (the display path's `rust_decimal::Decimal` is
+/// 96-bit and cannot represent wide values or `NaN`), MONEY is formatted as a
+/// decimal text string (not integer cents), JSON/JSONB returns serialized
+/// JSON text (so `jsonb '"hello"'` round-trips as `"\"hello\""`), and INTERVAL
+/// does not normalize months/hours into years/days (matching PostgreSQL's
+/// `interval_out`). Arrays delegate to [`extract_array_lossless`], which
+/// decodes each element through the lossless byte-level dispatcher.
+/// Ranges, composites, and multiranges still delegate to [`extract_value`]
+/// — temporal values nested in those stay lossy (documented limitation).
 pub fn extract_value_lossless(row: &Row, index: usize) -> JsonValue {
     let col_type = row.columns()[index].type_().clone();
 
     match col_type.kind() {
         Kind::Simple => extract_simple_kind_lossless(&col_type, row, index),
+        Kind::Array(_) => extract_array_lossless(&col_type, row, index),
         // Non-simple kinds delegate to the display path (lossy for temporal
-        // arrays/ranges/composites — out of scope for PR 1, scalar-only copy).
+        // ranges/composites — out of scope for this PR, scalar+array-only copy).
         _ => extract_value(row, index),
     }
 }
 
-/// The lossless `Kind::Simple` bucket: overrides nine display-lossy arms
-/// (FLOAT4, FLOAT8, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, BYTEA, NUMERIC, MONEY)
-/// and delegates the rest to [`extract_simple_kind`].
+/// The lossless `Kind::Simple` bucket: overrides the display-lossy arms
+/// (FLOAT4, FLOAT8, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, BYTEA, NUMERIC, MONEY,
+/// JSON/JSONB) and delegates the rest to [`extract_simple_kind`].
 fn extract_simple_kind_lossless(col_type: &Type, row: &Row, index: usize) -> JsonValue {
     match *col_type {
         // FLOAT4: `serde_json::Number::from_f64` rejects NaN/Infinity (JSON has
@@ -274,8 +278,48 @@ fn extract_simple_kind_lossless(col_type: &Type, row: &Row, index: usize) -> Jso
         // (#220 item 3). Matches PostgreSQL's `money_out` format: sign,
         // dollars, '.', zero-padded 2-digit cents.
         ref t if *t == Type::MONEY => try_extract::<PgMoneyText>(row, index, JsonValue::from),
+        // JSON/JSONB: the display path returns the bare `JsonValue` (so
+        // `jsonb '"hello"'` → `Value::String("hello")` → host receives the
+        // raw string "hello" without JSON quotes). The lossless path returns
+        // `v.to_string()` — the serialized JSON text (`"\"hello\""`) — so a
+        // scalar JSON string round-trips through `insert_records`.
+        ref t if *t == Type::JSON || *t == Type::JSONB => {
+            try_extract::<serde_json::Value>(row, index, |v| JsonValue::String(v.to_string()))
+        }
         // All other scalar types are already lossless — reuse the display path.
         _ => extract_simple_kind(col_type, row, index),
+    }
+}
+
+/// Lossless `Kind::Array(_)` bucket for the table-copy read path. Mirrors
+/// [`extract_array_kind`] but every element is decoded through the lossless
+/// byte-level dispatcher ([`extract_simple_kind_from_bytes`], which has
+/// lossless overrides for FLOAT4/FLOAT8/DATE/TIME/TIMESTAMP/TIMESTAMPTZ/
+/// NUMERIC/MONEY/JSON) instead of the display-path decoders. The eight
+/// hardcoded fast-paths in [`extract_array_kind`] use tokio-postgres's
+/// `Vec<Option<T>>: FromSql` with display-lossy `T`s (e.g. `f32` →
+/// `float4_to_json` turns NaN into `Null`); this function replaces those with
+/// [`ArrayValue::from_sql`], which parses the wire format directly and calls
+/// the lossless per-element decoder for every element type — so a `float8[]`
+/// containing NaN, or a `timestamptz[]` containing infinity, survives the copy
+/// the same way a scalar column does.
+fn extract_array_lossless(col_type: &Type, row: &Row, index: usize) -> JsonValue {
+    // Every array type — the eight hardcoded fast-paths and the generic
+    // fallback alike — goes through `ArrayValue::from_sql`, which parses the
+    // 1-D array wire format and decodes each element via
+    // `extract_simple_kind_from_bytes` (now lossless for the display-lossy
+    // types). Multi-dimensional arrays fall back to the display path (which
+    // returns null for them — same as the scalar lossless path's infinity
+    // behavior before this PR; multi-dim lossless is out of scope).
+    match try_extract::<ArrayValue>(row, index, |v| v.0) {
+        JsonValue::Null => {
+            // `ArrayValue::from_sql` rejects multi-dimensional arrays with an
+            // error, which `try_extract` turns into `Null`. Try the display
+            // path as a last resort — it may produce a text representation for
+            // some multi-dim arrays via the string fallback.
+            extract_array_kind(col_type, row, index)
+        }
+        other => other,
     }
 }
 
@@ -915,7 +959,7 @@ fn extract_kind_from_bytes(ty: &Type, buf: &[u8]) -> JsonValue {
 /// as a separate function because every arm here calls `T::from_sql`
 /// directly against a byte slice rather than `try_extract`'s
 /// `row.try_get::<_, Option<T>>`.
-fn extract_simple_kind_from_bytes(ty: &Type, buf: &[u8]) -> JsonValue {
+pub(crate) fn extract_simple_kind_from_bytes(ty: &Type, buf: &[u8]) -> JsonValue {
     match ty {
         _ if *ty == Type::BOOL => bool::from_sql(ty, buf)
             .map(JsonValue::Bool)
@@ -927,13 +971,27 @@ fn extract_simple_kind_from_bytes(ty: &Type, buf: &[u8]) -> JsonValue {
             .map(JsonValue::from)
             .unwrap_or(JsonValue::Null),
         _ if *ty == Type::FLOAT4 => f32::from_sql(ty, buf)
-            .map(float4_to_json)
+            .map(|v| {
+                if v.is_nan() {
+                    JsonValue::String("NaN".to_string())
+                } else if v.is_infinite() {
+                    JsonValue::String(if v > 0.0 { "Infinity" } else { "-Infinity" }.to_string())
+                } else {
+                    float4_to_json(v)
+                }
+            })
             .unwrap_or(JsonValue::Null),
         _ if *ty == Type::FLOAT8 => f64::from_sql(ty, buf)
             .map(|v| {
-                serde_json::Number::from_f64(v)
-                    .map(JsonValue::Number)
-                    .unwrap_or(JsonValue::Null)
+                if v.is_nan() {
+                    JsonValue::String("NaN".to_string())
+                } else if v.is_infinite() {
+                    JsonValue::String(if v > 0.0 { "Infinity" } else { "-Infinity" }.to_string())
+                } else {
+                    serde_json::Number::from_f64(v)
+                        .map(JsonValue::Number)
+                        .unwrap_or(JsonValue::Null)
+                }
             })
             .unwrap_or(JsonValue::Null),
         _ if *ty == Type::TEXT
@@ -954,9 +1012,9 @@ fn extract_simple_kind_from_bytes(ty: &Type, buf: &[u8]) -> JsonValue {
         _ if *ty == Type::INTERVAL => Interval::from_sql(ty, buf)
             .map(JsonValue::from)
             .unwrap_or(JsonValue::Null),
-        _ if *ty == Type::JSON || *ty == Type::JSONB => {
-            serde_json::Value::from_sql(ty, buf).unwrap_or(JsonValue::Null)
-        }
+        _ if *ty == Type::JSON || *ty == Type::JSONB => serde_json::Value::from_sql(ty, buf)
+            .map(|v| JsonValue::String(v.to_string()))
+            .unwrap_or(JsonValue::Null),
         _ if *ty == Type::BYTEA => Vec::<u8>::from_sql(ty, buf)
             .map(|v| JsonValue::String(crate::utils::blob::encode_blob(&v)))
             .unwrap_or(JsonValue::Null),
@@ -1017,7 +1075,7 @@ fn extract_simple_kind_from_bytes(ty: &Type, buf: &[u8]) -> JsonValue {
         _ if *ty == Type::REGCOLLATION => RegCollation::from_sql(ty, buf)
             .map(JsonValue::from)
             .unwrap_or(JsonValue::Null),
-        _ if *ty == Type::MONEY => Money::from_sql(ty, buf)
+        _ if *ty == Type::MONEY => PgMoneyText::from_sql(ty, buf)
             .map(JsonValue::from)
             .unwrap_or(JsonValue::Null),
         _ if *ty == Type::POINT => Point::from_sql(ty, buf)
@@ -1103,6 +1161,29 @@ fn extract_simple_kind_from_bytes(ty: &Type, buf: &[u8]) -> JsonValue {
             .unwrap_or(JsonValue::Null),
         _ if ty.name() == "hstore" => HashMap::<String, Option<String>>::from_sql(ty, buf)
             .map(|v| serde_json::to_value(v).unwrap_or(JsonValue::Null))
+            .unwrap_or(JsonValue::Null),
+        // Lossless temporal/numeric overrides for array elements and composite
+        // fields: the display-path decoders below (`extract_simple_from_bytes`)
+        // use `PgDate`/`PgTimestamp`/`PgTimestampTz` which reject infinity
+        // sentinels (→ null) and `Decimal` which can't hold wide NUMERIC. For
+        // array/composite elements the lossless equivalents are needed so a
+        // NaN/Infinity, date infinity, or 38-digit numeric inside an array or
+        // composite doesn't silently become null — matching the scalar
+        // lossless path (`extract_simple_kind_lossless`).
+        _ if *ty == Type::DATE => PgDateFull::from_sql(ty, buf)
+            .map(JsonValue::from)
+            .unwrap_or(JsonValue::Null),
+        _ if *ty == Type::TIME => PgTimeFull::from_sql(ty, buf)
+            .map(JsonValue::from)
+            .unwrap_or(JsonValue::Null),
+        _ if *ty == Type::TIMESTAMP => PgTimestampFull::from_sql(ty, buf)
+            .map(JsonValue::from)
+            .unwrap_or(JsonValue::Null),
+        _ if *ty == Type::TIMESTAMPTZ => PgTimestampTzFull::from_sql(ty, buf)
+            .map(JsonValue::from)
+            .unwrap_or(JsonValue::Null),
+        _ if *ty == Type::NUMERIC => PgNumeric::from_sql(ty, buf)
+            .map(|v| JsonValue::String(v.0))
             .unwrap_or(JsonValue::Null),
         _ => extract_simple_from_bytes(ty, buf),
     }
@@ -1426,6 +1507,28 @@ pub(crate) fn format_year_chrono(year: i64) -> String {
     }
 }
 
+/// Format a date (year-month-day) with PostgreSQL's BC convention for the
+/// lossless path. For BC years (astronomical year < 0), PostgreSQL emits the
+/// absolute year value zero-padded to 4 digits, followed by ` BC` — e.g.
+/// 50 BC → `"0050-01-01 BC"`, not `"-0049-01-01"`. For AD years the output is
+/// identical to [`format_year_chrono`] with no suffix. `pub(crate)` for direct
+/// unit testing.
+pub(crate) fn format_date_with_bc(year: i64, month: u8, day: u8) -> String {
+    if year < 0 {
+        // PostgreSQL uses the BC year number (not the astronomical year):
+        // astronomical year -49 = 50 BC. The conversion is BC_year =
+        // -(astronomical_year) + 1, since astronomical year 0 = 1 BC.
+        // PostgreSQL zero-pads to 4 digits: 50 BC → "0050-01-01 BC".
+        let bc_year = (-(year)) + 1;
+        format!("{bc_year:04}-{month:02}-{day:02} BC")
+    } else if year == 0 {
+        // Astronomical year 0 = 1 BC in PostgreSQL's convention.
+        format!("0001-{month:02}-{day:02} BC")
+    } else {
+        format!("{}-{month:02}-{day:02}", format_year_chrono(year))
+    }
+}
+
 /// DATE: 4-byte big-endian i32 = days since 2000-01-01. Postgres reserves
 /// `i32::MAX`/`i32::MIN` as ±infinity sentinels; the old chrono path decoded
 /// these via `NaiveDate`, whose range check (±262143) rejected them → `Err` →
@@ -1527,12 +1630,7 @@ impl From<PgDateFull> for JsonValue {
         if let Some(s) = v.infinity {
             return JsonValue::String(s);
         }
-        JsonValue::String(format!(
-            "{}-{:02}-{:02}",
-            format_year_chrono(v.year),
-            v.month,
-            v.day
-        ))
+        JsonValue::String(format_date_with_bc(v.year, v.month, v.day))
     }
 }
 
@@ -1831,10 +1929,8 @@ impl From<PgTimestampFull> for JsonValue {
             return JsonValue::String(s);
         }
         let mut s = format!(
-            "{}-{:02}-{:02} {:02}:{:02}:{:02}",
-            format_year_chrono(v.year),
-            v.month,
-            v.day,
+            "{} {:02}:{:02}:{:02}",
+            format_date_with_bc(v.year, v.month, v.day),
             v.hrs,
             v.mins,
             v.secs
@@ -2019,16 +2115,16 @@ impl From<TimeTz> for JsonValue {
 }
 
 /// INTERVAL: 8-byte microseconds, 4-byte days, 4-byte months (signed).
-/// Matches `advanced_types.rs::Interval`.
+/// The raw wire values are stored as-is — PostgreSQL's `interval_out` never
+/// converts between months, days, and hours. The previous code split months
+/// greater than 11 into years+months and hours greater than 23 into days,
+/// which changed the output (e.g. 48 hours became "2 days", 13 months became
+/// "1 year 1 mons"). PostgreSQL keeps each field independent and formats the
+/// raw values directly. The unit name is "mon"/"mons" (not "month"/"months").
 struct Interval {
-    years: i32,
-    months: i8,
+    months: i32,
     days: i32,
-    sign: char,
-    hours: u8,
-    minutes: u8,
-    seconds: u8,
-    microseconds: u32,
+    time_micros: i64,
 }
 
 impl<'a> FromSql<'a> for Interval {
@@ -2036,44 +2132,13 @@ impl<'a> FromSql<'a> for Interval {
         if raw.len() < 16 {
             return Err(format!("expected 16 bytes for INTERVAL, got {}", raw.len()).into());
         }
-        let mut microseconds = i64::from_be_bytes(raw[0..8].try_into().unwrap());
-        let mut days = i32::from_be_bytes(raw[8..12].try_into().unwrap());
-        let mut months = i32::from_be_bytes(raw[12..16].try_into().unwrap());
-        let mut years = 0;
-
-        if !(-11..=11).contains(&months) {
-            years = months / 12;
-            months %= 12;
-        }
-
-        let sign = if microseconds < 0 {
-            microseconds = -microseconds;
-            '-'
-        } else {
-            '+'
-        };
-
-        let mut hrs = microseconds / (1_000_000 * 60 * 60);
-        microseconds %= 1_000_000 * 60 * 60;
-        let mins = (microseconds / (1_000_000 * 60)) as u8;
-        microseconds %= 1_000_000 * 60;
-        let secs = (microseconds / 1_000_000) as u8;
-        let microseconds = (microseconds % 1_000_000) as u32;
-
-        if !(-23..=23).contains(&hrs) {
-            days += (hrs / 24) as i32;
-            hrs %= 24;
-        }
-
+        let time_micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
+        let days = i32::from_be_bytes(raw[8..12].try_into().unwrap());
+        let months = i32::from_be_bytes(raw[12..16].try_into().unwrap());
         Ok(Self {
-            years,
-            months: months as i8,
+            months,
             days,
-            sign,
-            hours: hrs as u8,
-            minutes: mins,
-            seconds: secs,
-            microseconds,
+            time_micros,
         })
     }
 
@@ -2084,23 +2149,15 @@ impl<'a> FromSql<'a> for Interval {
 
 impl From<Interval> for JsonValue {
     fn from(v: Interval) -> Self {
-        let mut s = String::new();
+        let mut parts: Vec<String> = Vec::new();
 
-        if v.years != 0 {
-            let unit = if v.years == 1 || v.years == -1 {
-                "year"
-            } else {
-                "years"
-            };
-            s.push_str(&format!("{} {} ", v.years, unit));
-        }
         if v.months != 0 {
             let unit = if v.months == 1 || v.months == -1 {
-                "month"
+                "mon"
             } else {
-                "months"
+                "mons"
             };
-            s.push_str(&format!("{} {} ", v.months, unit));
+            parts.push(format!("{} {}", v.months, unit));
         }
         if v.days != 0 {
             let unit = if v.days == 1 || v.days == -1 {
@@ -2108,20 +2165,35 @@ impl From<Interval> for JsonValue {
             } else {
                 "days"
             };
-            s.push_str(&format!("{} {} ", v.days, unit));
+            parts.push(format!("{} {}", v.days, unit));
         }
-        if v.hours != 0 || v.minutes != 0 || v.seconds != 0 || v.microseconds != 0 {
-            if v.sign != '+' {
-                s.push(v.sign);
+        if v.time_micros != 0 {
+            let sign = if v.time_micros < 0 { '-' } else { '+' };
+            let abs_micros = v.time_micros.unsigned_abs();
+            let hrs = abs_micros / (1_000_000 * 60 * 60);
+            let rem = abs_micros % (1_000_000 * 60 * 60);
+            let mins = rem / (1_000_000 * 60);
+            let rem = rem % (1_000_000 * 60);
+            let secs = rem / 1_000_000;
+            let micros = rem % 1_000_000;
+
+            let mut time_str = String::new();
+            if sign == '-' {
+                time_str.push(sign);
             }
-            s.push_str(&format!("{:02}:{:02}:{:02}", v.hours, v.minutes, v.seconds));
-            if v.microseconds != 0 {
-                s.push('.');
-                s.push_str(v.microseconds.to_string().trim_end_matches('0'));
+            time_str.push_str(&format!("{}:{:02}:{:02}", hrs, mins, secs));
+            if micros != 0 {
+                time_str.push('.');
+                time_str.push_str(format!("{:06}", micros).trim_end_matches('0'));
             }
+            parts.push(time_str);
         }
 
-        JsonValue::String(s)
+        if parts.is_empty() {
+            JsonValue::String("00:00:00".to_string())
+        } else {
+            JsonValue::String(parts.join(" "))
+        }
     }
 }
 

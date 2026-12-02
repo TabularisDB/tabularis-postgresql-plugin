@@ -22,6 +22,7 @@ use tokio_postgres::types::{ToSql, Type};
 
 use crate::binding::{bind_pg_value, BindOptions, TypedPgParam};
 use crate::client;
+use crate::client::ColumnTypeInfo;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -46,6 +47,22 @@ fn copy_session_queries() -> &'static Mutex<HashMap<String, String>> {
 /// when the host releases the session (#220 item 5).
 pub fn clear_copy_session_query(session_id: &str) {
     copy_session_queries().lock().unwrap().remove(session_id);
+}
+
+/// Strip a trailing `-- ...` line comment from a query string. The
+/// cursor path's `build_paginated_query` uses a comment-aware lexer; the
+/// cursor path must too, or a trailing `-- comment` breaks DECLARE (#222).
+/// This is a simple version that doesn't handle `--` inside strings -- the
+/// query comes from the host (trusted) and is a single SELECT.
+fn strip_trailing_line_comment(query: &str) -> &str {
+    if let Some(pos) = query.rfind("--") {
+        let before = &query[..pos];
+        let single_quotes = before.matches('\'').count() - before.matches("''").count();
+        if single_quotes.is_multiple_of(2) {
+            return before.trim_end();
+        }
+    }
+    query
 }
 
 /// `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` — the snapshot the first
@@ -207,6 +224,10 @@ async fn run_one_shot(
     let _ = pg_client
         .batch_execute(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
         .await;
+    // Clear any session-level GUCs the read may have set (e.g. SET LOCAL
+    // search_path) so they don't leak to the next borrower via the recycled
+    // pooled connection (#222).
+    let _ = pg_client.batch_execute("RESET ALL").await;
     drop(cancel_guard);
     result
 }
@@ -321,7 +342,10 @@ async fn run_snapshot(
         // cursor path must too (#214 review finding, #220 item 7: trim
         // whitespace before the `;` so `"; "` and `"; -- comment"` don't
         // leave a stray token that breaks the DECLARE).
-        let trimmed_query = query.trim_end().trim_end_matches(';').trim_end();
+        let trimmed_query = strip_trailing_line_comment(query)
+            .trim_end()
+            .trim_end_matches(';')
+            .trim_end();
         // Record the query for this session so a later `read_rows` with a
         // different query is rejected instead of silently returning the old
         // cursor's rows (#220 item 5).
@@ -753,7 +777,7 @@ async fn exec_insert_batch(
     let mut hstore_oids: std::collections::HashMap<String, Option<u32>> =
         std::collections::HashMap::new();
     for col in &columns {
-        if column_types.get(col).map(String::as_str) == Some("hstore") {
+        if column_types.get(col).map(|i| i.type_name.as_str()) == Some("hstore") {
             let oid = client::get_hstore_oid_for_column(conn_params, schema, table, col)
                 .await
                 .unwrap_or(None);
@@ -808,7 +832,7 @@ async fn exec_insert_batch(
 /// `insert_record` path re-queries per insert; a batch amortizes this).
 struct ResolvedTypes {
     columns: Vec<String>,
-    column_types: std::collections::HashMap<String, String>,
+    column_types: std::collections::HashMap<String, ColumnTypeInfo>,
     enum_types: std::collections::HashMap<String, String>,
     hstore_oids: std::collections::HashMap<String, Option<u32>>,
 }
@@ -875,13 +899,15 @@ async fn build_and_execute_chunks(
                     .get(col)
                     .ok_or_else(|| format!("insert_records: row is missing column '{col}'"))?
                     .clone();
-                let column_type = types.column_types.get(col).map(String::as_str);
+                let column_type = types.column_types.get(col).map(|i| i.type_name.as_str());
                 let hstore_oid = types.hstore_oids.get(col).copied().unwrap_or(None);
+                let char_max_len = types.column_types.get(col).and_then(|i| i.char_max_len);
                 let options = BindOptions {
                     column_type,
                     enum_type: types.enum_types.get(col).map(String::as_str),
                     allow_default: false,
                     hstore_oid,
+                    char_max_len,
                 };
                 let bound = bind_pg_value(val, placeholder_idx, &options)?;
                 fragments.push(bound.sql);

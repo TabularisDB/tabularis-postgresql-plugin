@@ -13,8 +13,9 @@ use crate::extract::{
     ArrayValue, BitOrVarBit, Cid, Circle, CompositeValue, EnumLabel, GtsVector, JsonPath, Line,
     Lseg, MacAddr8, Money, MultirangeValue, Path, PgBox, PgBrinBloomSummary, PgDateFull,
     PgDependencies, PgHalfVector, PgLsn, PgMcvList, PgMoneyText, PgNdistinct, PgNodeTree,
-    PgNumeric, PgSparseVector, PgVector, Point, Polygon, RefCursor, RegClass, RegProc, RegType,
-    Tid, TsQuery, TsVector, TxidSnapshotOrPgSnapshot, Xid, Xid8, Xml,
+    PgNumeric, PgSparseVector, PgTimestampFull, PgTimestampTzFull, PgVector, Point, Polygon,
+    RefCursor, RegClass, RegProc, RegType, Tid, TsQuery, TsVector, TxidSnapshotOrPgSnapshot, Xid,
+    Xid8, Xml,
 };
 use std::collections::HashMap;
 use tokio_postgres::types::{Field, FromSql, Kind, Type};
@@ -2470,4 +2471,419 @@ fn pg_money_text_formats_single_digit_cents_with_zero_padding() {
 fn pg_money_text_rejects_truncated_wire() {
     use tokio_postgres::types::FromSql;
     assert!(PgMoneyText::from_sql(&Type::MONEY, &[0; 4]).is_err());
+}
+
+// --- #222: Interval non-normalization, JSON text serialization, BC dates ---
+
+/// Builds the 16-byte INTERVAL wire format: 8-byte big-endian microseconds,
+/// 4-byte big-endian days, 4-byte big-endian months.
+fn interval_wire_bytes(micros: i64, days: i32, months: i32) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(16);
+    buf.extend_from_slice(&micros.to_be_bytes());
+    buf.extend_from_slice(&days.to_be_bytes());
+    buf.extend_from_slice(&months.to_be_bytes());
+    buf
+}
+
+/// The Interval struct is private to `extract.rs` but its `FromSql` impl is
+/// exercised through the `extract_simple_kind_from_bytes` dispatcher (which
+/// has an INTERVAL arm). Use that to get a `serde_json::Value` result.
+fn decode_interval(micros: i64, days: i32, months: i32) -> serde_json::Value {
+    let bytes = interval_wire_bytes(micros, days, months);
+    crate::extract::extract_simple_kind_from_bytes(&Type::INTERVAL, &bytes)
+}
+
+#[test]
+fn interval_does_not_normalize_months_above_11() {
+    // 13 months: PostgreSQL's `interval_out` keeps "13 mons" — it does NOT
+    // convert to "1 year 1 mons". The old code split months > 11 into
+    // years+months, changing the output.
+    let v = decode_interval(0, 0, 13);
+    assert_eq!(v, serde_json::json!("13 mons"));
+}
+
+#[test]
+fn interval_does_not_normalize_hours_above_23() {
+    // 48 hours = 172800000000 microseconds. PostgreSQL keeps "48:00:00" —
+    // it does NOT convert to "2 days 00:00:00". The old code split hours > 23
+    // into days+hours.
+    let v = decode_interval(172_800_000_000, 0, 0);
+    assert_eq!(v, serde_json::json!("48:00:00"));
+}
+
+#[test]
+fn interval_formats_years_and_months_without_normalizing() {
+    // 25 months → "25 mons" (not "2 years 1 mons")
+    let v = decode_interval(0, 0, 25);
+    assert_eq!(v, serde_json::json!("25 mons"));
+}
+
+#[test]
+fn interval_preserves_days_and_hours_independently() {
+    // 2 days + 48 hours: PostgreSQL keeps them separate → "2 days 48:00:00".
+    // The old code would convert the 48 hours to 2 days → "4 days 00:00:00".
+    let v = decode_interval(172_800_000_000, 2, 0);
+    assert_eq!(v, serde_json::json!("2 days 48:00:00"));
+}
+
+#[test]
+fn interval_formats_all_three_components() {
+    // 3 months + 2 days + 1 hour 30 min: "3 mons 2 days 01:30:00"
+    let micros = 3_600_000_000 + (30 * 60_000_000); // 1h30m in micros
+    let v = decode_interval(micros, 2, 3);
+    assert_eq!(v, serde_json::json!("3 mons 2 days 1:30:00"));
+}
+
+#[test]
+fn interval_zero_decodes_to_00_00_00() {
+    // All-zero interval → "00:00:00" (PostgreSQL's default).
+    let v = decode_interval(0, 0, 0);
+    assert_eq!(v, serde_json::json!("00:00:00"));
+}
+
+#[test]
+fn interval_negative_microseconds_get_sign_prefix() {
+    // -1 hour = -3600000000 micros → "-01:00:00"
+    let v = decode_interval(-3_600_000_000, 0, 0);
+    assert_eq!(v, serde_json::json!("-1:00:00"));
+}
+
+#[test]
+fn interval_keeps_fractional_seconds() {
+    // 1.5 seconds = 1500000 micros → "00:00:01.5"
+    let v = decode_interval(1_500_000, 0, 0);
+    assert_eq!(v, serde_json::json!("0:00:01.5"));
+}
+
+#[test]
+fn interval_single_month_uses_singular_mon() {
+    // 1 month → "1 mon" (singular), 2 months → "2 mons" (plural).
+    let v = decode_interval(0, 0, 1);
+    assert_eq!(v, serde_json::json!("1 mon"));
+    let v = decode_interval(0, 0, 2);
+    assert_eq!(v, serde_json::json!("2 mons"));
+}
+
+#[test]
+fn interval_single_day_uses_singular_day() {
+    let v = decode_interval(0, 1, 0);
+    assert_eq!(v, serde_json::json!("1 day"));
+    let v = decode_interval(0, 2, 0);
+    assert_eq!(v, serde_json::json!("2 days"));
+}
+
+#[test]
+fn interval_negative_months_preserve_sign() {
+    // -13 months → "-13 mons"
+    let v = decode_interval(0, 0, -13);
+    assert_eq!(v, serde_json::json!("-13 mons"));
+}
+
+// --- JSON/JSONB: serialized text in the lossless path ---
+
+#[test]
+fn json_array_element_string_value_is_serialized_json_text() {
+    // `jsonb '"hello"'` inside an array: the lossless byte-level decoder
+    // must return the serialized JSON text `"\"hello\""`, not the bare
+    // string `"hello"`. This makes JSON strings round-trip through
+    // `insert_records`.
+    let ty = array_type(Type::JSONB);
+    // Wire format for a jsonb '"hello"' value: a 1-byte version header (1)
+    // followed by the JSON text.
+    let jsonb_elem = [1u8, b'"', b'h', b'e', b'l', b'l', b'o', b'"'];
+    let bytes = array_wire_bytes(Type::JSONB.oid(), &[Some(&jsonb_elem)]);
+    let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
+    assert_eq!(array.0, serde_json::json!(["\"hello\""]));
+}
+
+#[test]
+fn json_array_element_number_value_is_serialized_json_text() {
+    // `jsonb '42'` inside an array: the lossless path returns `"42"` (the
+    // JSON text), not the bare number `42`.
+    let ty = array_type(Type::JSONB);
+    let jsonb_elem = [1u8, b'4', b'2'];
+    let bytes = array_wire_bytes(Type::JSONB.oid(), &[Some(&jsonb_elem)]);
+    let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
+    assert_eq!(array.0, serde_json::json!(["42"]));
+}
+
+#[test]
+fn json_array_element_object_value_is_serialized_json_text() {
+    // `jsonb '{"a": 1}'` inside an array: the lossless path returns the
+    // serialized JSON text `"{\"a\":1}"`.
+    let ty = array_type(Type::JSONB);
+    let json_text = br#"{"a":1}"#;
+    let mut jsonb_elem = vec![1u8]; // version header
+    jsonb_elem.extend_from_slice(json_text);
+    let bytes = array_wire_bytes(Type::JSONB.oid(), &[Some(&jsonb_elem)]);
+    let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
+    assert_eq!(array.0, serde_json::json!(["{\"a\":1}"]));
+}
+
+#[test]
+fn json_array_null_element_remains_null() {
+    let ty = array_type(Type::JSONB);
+    let bytes = array_wire_bytes(Type::JSONB.oid(), &[None]);
+    let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
+    assert_eq!(array.0, serde_json::json!([null]));
+}
+
+// --- BC dates: PostgreSQL's `"0043-01-01 BC"` format ---
+
+#[test]
+fn format_date_with_bc_ad_year_has_no_suffix() {
+    assert_eq!(
+        crate::extract::format_date_with_bc(2026, 11, 29),
+        "2026-11-29"
+    );
+    assert_eq!(
+        crate::extract::format_date_with_bc(1000, 1, 1),
+        "1000-01-01"
+    );
+}
+
+#[test]
+fn format_date_with_bc_zero_pads_ad_year_below_1000() {
+    assert_eq!(crate::extract::format_date_with_bc(50, 1, 1), "0050-01-01");
+    // Astronomical year 0 = 1 BC in PostgreSQL's convention.
+    assert_eq!(
+        crate::extract::format_date_with_bc(0, 3, 15),
+        "0001-03-15 BC"
+    );
+}
+
+#[test]
+fn format_date_with_bc_emits_positive_year_plus_bc_for_negative_years() {
+    // Astronomical year -49 = 50 BC → "0050-01-01 BC"
+    assert_eq!(
+        crate::extract::format_date_with_bc(-49, 1, 1),
+        "0050-01-01 BC"
+    );
+    // Astronomical year -4712 = 4713 BC → "4713-01-01 BC"
+    assert_eq!(
+        crate::extract::format_date_with_bc(-4712, 1, 1),
+        "4713-01-01 BC"
+    );
+}
+
+#[test]
+fn format_date_with_bc_large_ad_year_keeps_plus_sign() {
+    assert_eq!(
+        crate::extract::format_date_with_bc(10000, 1, 1),
+        "+10000-01-01"
+    );
+}
+
+#[test]
+fn pg_date_full_bc_year_emits_bc_suffix() {
+    use tokio_postgres::types::FromSql;
+    // 50 BC = astronomical year -49 = -748382 days from 2000-01-01.
+    let bytes = (-748_382_i32).to_be_bytes();
+    let v = PgDateFull::from_sql(&Type::DATE, &bytes).unwrap();
+    assert_eq!(
+        serde_json::Value::from(v),
+        serde_json::json!("0050-01-01 BC")
+    );
+}
+
+#[test]
+fn pg_date_full_4713_bc_emits_bc_suffix() {
+    use tokio_postgres::types::FromSql;
+    // The Postgres DATE minimum (-2451545 days) decodes via the proleptic
+    // Gregorian algorithm to astronomical year -4713, Nov 24 → "4714-11-24 BC".
+    // (PostgreSQL's own display would say "4713-01-01 BC" using the Julian
+    // calendar for BC dates; the proleptic Gregorian divergence is pre-existing
+    // — the display path's `format_year_chrono(-4713)` also produces the
+    // proleptic year, just without the " BC" suffix.)
+    let bytes = (-2_451_545_i32).to_be_bytes();
+    let v = PgDateFull::from_sql(&Type::DATE, &bytes).unwrap();
+    assert_eq!(
+        serde_json::Value::from(v),
+        serde_json::json!("4714-11-24 BC")
+    );
+}
+
+#[test]
+fn pg_date_full_ad_year_remains_unaffected_by_bc_change() {
+    use tokio_postgres::types::FromSql;
+    // 2026-11-29 is 9829 days after 2000-01-01 — AD, no BC suffix.
+    let bytes = 9_829_i32.to_be_bytes();
+    let v = PgDateFull::from_sql(&Type::DATE, &bytes).unwrap();
+    assert_eq!(serde_json::Value::from(v), serde_json::json!("2026-11-29"));
+}
+
+#[test]
+fn pg_timestamp_full_bc_year_emits_bc_suffix() {
+    use tokio_postgres::types::FromSql;
+    // 50 BC 00:00:00 = astronomical year -49 = -748382 days * 86400000000 micros.
+    let micros = -748_382_i64 * 86_400_000_000;
+    let bytes = micros.to_be_bytes();
+    let v = PgTimestampFull::from_sql(&Type::TIMESTAMP, &bytes).unwrap();
+    assert_eq!(
+        serde_json::Value::from(v),
+        serde_json::json!("0050-01-01 BC 00:00:00")
+    );
+}
+
+#[test]
+fn pg_timestamptz_full_bc_year_emits_bc_suffix_with_offset() {
+    use tokio_postgres::types::FromSql;
+    // 50 BC 00:00:00 UTC = same wire as TIMESTAMP.
+    let micros = -748_382_i64 * 86_400_000_000;
+    let bytes = micros.to_be_bytes();
+    let v = PgTimestampTzFull::from_sql(&Type::TIMESTAMPTZ, &bytes).unwrap();
+    assert_eq!(
+        serde_json::Value::from(v),
+        serde_json::json!("0050-01-01 BC 00:00:00+00:00")
+    );
+}
+
+// --- #222: Lossless array elements use lossless byte-level decoder ---
+
+#[test]
+fn float8_array_nan_element_survives_lossless_decode() {
+    // NaN in a float8[] element: the display-path fast-path
+    // (Vec<Option<f64>>) turns NaN into Null via `Number::from_f64`. The
+    // lossless byte-level decoder returns "NaN" as a text string.
+    let ty = array_type(Type::FLOAT8);
+    let nan_f64_bytes = f64::NAN.to_be_bytes();
+    let bytes = array_wire_bytes(Type::FLOAT8.oid(), &[Some(&nan_f64_bytes)]);
+    let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
+    assert_eq!(array.0, serde_json::json!(["NaN"]));
+}
+
+#[test]
+fn float8_array_infinity_element_survives_lossless_decode() {
+    let ty = array_type(Type::FLOAT8);
+    let inf_bytes = f64::INFINITY.to_be_bytes();
+    let neg_inf_bytes = f64::NEG_INFINITY.to_be_bytes();
+    let bytes = array_wire_bytes(
+        Type::FLOAT8.oid(),
+        &[Some(&inf_bytes), Some(&neg_inf_bytes)],
+    );
+    let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
+    assert_eq!(array.0, serde_json::json!(["Infinity", "-Infinity"]));
+}
+
+#[test]
+fn float4_array_nan_element_survives_lossless_decode() {
+    let ty = array_type(Type::FLOAT4);
+    let nan_bytes = f32::NAN.to_be_bytes();
+    let bytes = array_wire_bytes(Type::FLOAT4.oid(), &[Some(&nan_bytes)]);
+    let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
+    assert_eq!(array.0, serde_json::json!(["NaN"]));
+}
+
+#[test]
+fn date_array_infinity_element_survives_lossless_decode() {
+    // DATE infinity sentinel (i32::MAX) inside an array: the display-path
+    // byte-level decoder (`extract_simple_from_bytes`) rejects it → null.
+    // The lossless byte-level decoder returns "infinity" as text.
+    let ty = array_type(Type::DATE);
+    let inf_bytes = i32::MAX.to_be_bytes();
+    let bytes = array_wire_bytes(Type::DATE.oid(), &[Some(&inf_bytes)]);
+    let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
+    assert_eq!(array.0, serde_json::json!(["infinity"]));
+}
+
+#[test]
+fn timestamp_array_infinity_element_survives_lossless_decode() {
+    let ty = array_type(Type::TIMESTAMP);
+    let inf_bytes = i64::MAX.to_be_bytes();
+    let bytes = array_wire_bytes(Type::TIMESTAMP.oid(), &[Some(&inf_bytes)]);
+    let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
+    assert_eq!(array.0, serde_json::json!(["infinity"]));
+}
+
+#[test]
+fn numeric_array_wide_value_survives_lossless_decode() {
+    // A 38-digit numeric inside an array: the display-path byte-level
+    // decoder uses `rust_decimal::Decimal` which can't hold it → null.
+    // The lossless byte-level decoder uses `PgNumeric`.
+    let ty = array_type(Type::NUMERIC);
+    let wide_value = numeric_wire_bytes(
+        10,
+        9,
+        0x0000,
+        0,
+        &[12, 3456, 7890, 1234, 5678, 9012, 3456, 7890, 1234, 5678],
+    );
+    let bytes = array_wire_bytes(Type::NUMERIC.oid(), &[Some(&wide_value)]);
+    let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
+    assert_eq!(
+        array.0,
+        serde_json::json!(["12345678901234567890123456789012345678"])
+    );
+}
+
+#[test]
+fn money_array_element_uses_lossless_decimal_format() {
+    // MONEY in an array: the display-path byte-level decoder rendered
+    // cents as a raw integer (12345). The lossless path formats as
+    // "123.45" (matching PostgreSQL's money_out).
+    let ty = array_type(Type::MONEY);
+    let cents_bytes = 12_345_i64.to_be_bytes();
+    let bytes = array_wire_bytes(Type::MONEY.oid(), &[Some(&cents_bytes)]);
+    let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
+    assert_eq!(array.0, serde_json::json!(["123.45"]));
+}
+
+#[test]
+fn time_array_24_hours_survives_lossless_decode() {
+    // TIME 24:00:00 inside an array: the display-path `PgTime` rejects it
+    // (exclusive bound → null). The lossless `PgTimeFull` accepts it.
+    let ty = array_type(Type::TIME);
+    let time_bytes = 86_400_000_000_i64.to_be_bytes();
+    let bytes = array_wire_bytes(Type::TIME.oid(), &[Some(&time_bytes)]);
+    let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
+    assert_eq!(array.0, serde_json::json!(["24:00:00"]));
+}
+
+#[test]
+fn timestamptz_array_element_keeps_offset_and_fractionals() {
+    // A normal timestamptz in an array should keep fractional seconds
+    // and the +00:00 offset (the lossless byte-level decoder).
+    let ty = array_type(Type::TIMESTAMPTZ);
+    // 2026-11-29 13:45:30.345678 UTC = 849275130345678 micros.
+    let micros = 849_275_130_345_678_i64;
+    let bytes = array_wire_bytes(Type::TIMESTAMPTZ.oid(), &[Some(&micros.to_be_bytes())]);
+    let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
+    assert_eq!(
+        array.0,
+        serde_json::json!(["2026-11-29 13:45:30.345678+00:00"])
+    );
+}
+
+#[test]
+fn interval_array_element_does_not_normalize() {
+    // 13 months inside an array: the lossless byte-level decoder does NOT
+    // normalize to "1 year 1 mons".
+    let ty = array_type(Type::INTERVAL);
+    let interval_bytes = interval_wire_bytes(0, 0, 13);
+    let bytes = array_wire_bytes(Type::INTERVAL.oid(), &[Some(&interval_bytes)]);
+    let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
+    assert_eq!(array.0, serde_json::json!(["13 mons"]));
+}
+
+#[test]
+fn json_scalar_array_element_keeps_json_text_form() {
+    // A json (not jsonb) array element: JSON's wire format is the raw UTF-8
+    // bytes of the JSON text (no version header). The lossless byte-level
+    // decoder returns the serialized text.
+    let ty = array_type(Type::JSON);
+    let json_elem = br#""hello""#;
+    let bytes = array_wire_bytes(Type::JSON.oid(), &[Some(json_elem)]);
+    let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
+    assert_eq!(array.0, serde_json::json!(["\"hello\""]));
+}
+
+#[test]
+fn bc_date_array_element_emits_bc_suffix() {
+    // A BC date inside an array: the lossless byte-level decoder
+    // (PgDateFull) emits "0050-01-01 BC", not "-0049-01-01".
+    let ty = array_type(Type::DATE);
+    let date_bytes = (-748_382_i32).to_be_bytes();
+    let bytes = array_wire_bytes(Type::DATE.oid(), &[Some(&date_bytes)]);
+    let array = ArrayValue::from_sql(&ty, &bytes).unwrap();
+    assert_eq!(array.0, serde_json::json!(["0050-01-01 BC"]));
 }

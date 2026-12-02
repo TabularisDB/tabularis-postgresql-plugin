@@ -256,13 +256,26 @@ pub async fn query_typed(
         .map_err(|e| format_pg_error(&e))
 }
 
+/// Per-column type info returned by [`get_column_types_map`]: the resolved
+/// type name (same value the old `HashMap<String, String>` carried) plus the
+/// `character_maximum_length` for fixed-length character/bit types, needed
+/// to construct the correct `bit(n)` CAST in binding (#222).
+#[derive(Clone, Debug, Default)]
+pub struct ColumnTypeInfo {
+    pub type_name: String,
+    pub char_max_len: Option<i64>,
+}
+
 /// Fetch data types for every column in a table as a name -> type map.
 /// Used by insert to resolve type-aware binding for all columns in one query.
+/// Also fetches `character_maximum_length` (needed for `bit(n)` CAST in
+/// binding -- #222); the length is `None` for columns without a fixed
+/// character length.
 pub async fn get_column_types_map(
     params: &ConnectionParams,
     table: &str,
     schema: &str,
-) -> Result<std::collections::HashMap<String, String>, String> {
+) -> Result<std::collections::HashMap<String, ColumnTypeInfo>, String> {
     let query = r#"
         SELECT
             column_name,
@@ -270,7 +283,8 @@ pub async fn get_column_types_map(
                 WHEN data_type = 'USER-DEFINED' THEN udt_name
                 WHEN data_type = 'ARRAY' THEN udt_name
                 ELSE data_type
-            END AS resolved_type
+            END AS resolved_type,
+            character_maximum_length
         FROM information_schema.columns
         WHERE table_schema = $1 AND table_name = $2
     "#;
@@ -280,7 +294,17 @@ pub async fn get_column_types_map(
         .filter_map(|r| {
             let name: String = r.try_get("column_name").ok()?;
             let ty: String = r.try_get("resolved_type").ok()?;
-            Some((name, ty))
+            let char_max_len: Option<i64> = r
+                .try_get::<_, Option<i64>>("character_maximum_length")
+                .ok()
+                .flatten();
+            Some((
+                name,
+                ColumnTypeInfo {
+                    type_name: ty,
+                    char_max_len,
+                },
+            ))
         })
         .collect())
 }
