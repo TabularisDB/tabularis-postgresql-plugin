@@ -22,6 +22,9 @@ pub async fn execute_query(id: Value, params: &Value) -> Value {
         .map(|v| v as u32);
     let page = params.get("page").and_then(Value::as_u64).unwrap_or(1) as u32;
     let schema = params.get("schema").and_then(Value::as_str);
+    if manual_commit_without_session(params) {
+        return error_response(id, -32602, MANUAL_COMMIT_NEEDS_SESSION);
+    }
     let session = TabSession::from_params(params);
 
     // One statement at a time is how a transaction is actually driven -
@@ -80,6 +83,9 @@ pub async fn execute_query_batch(id: Value, params: &Value) -> Value {
     // The host sends the editor tab's id. A batch that leaves a transaction
     // open keeps its connection under this key so the next batch from the
     // same tab continues that transaction.
+    if manual_commit_without_session(params) {
+        return error_response(id, -32602, MANUAL_COMMIT_NEEDS_SESSION);
+    }
     let session = TabSession::from_params(params);
 
     match run_batch_in_session(&conn_params, &queries, limit, page, schema, session, &id).await {
@@ -160,25 +166,18 @@ async fn run_batch_in_session(
     // ahead of the first statement, or with it (see `with_search_path`).
     let mut pending_search_path = schema.filter(|_| !reused);
 
-    // Manual commit: the run joins the session's transaction, so one starts
-    // before the first statement when none is open. The search_path goes
-    // first, as a session setting that outlives the transaction.
+    // Manual commit: every statement joins the session's transaction, so one
+    // starts before any statement that finds none open. That is checked per
+    // statement: a failing statement or a typed COMMIT ends the transaction
+    // mid-batch, and the statements after it must not run in autocommit.
     let manual_commit = session.is_some_and(|tab| tab.manual_commit);
-    if starts_manual_transaction(manual_commit, in_transaction, queries) {
-        if let Some(schema) = pending_search_path.take() {
-            apply_search_path(&pg_client, schema).await?;
-        }
-        pg_client.batch_execute("BEGIN").await.map_err(|e| {
-            format!(
-                "Failed to start the transaction: {}",
-                client::format_pg_error(&e)
-            )
-        })?;
-        in_transaction = true;
-    }
 
     let mut results: Vec<Value> = Vec::new();
     for query in queries {
+        if starts_manual_transaction(manual_commit, in_transaction, query) {
+            begin_manual_transaction(&pg_client, conn_params, pending_search_path.take()).await?;
+            in_transaction = true;
+        }
         let start = Instant::now();
 
         let search_path_with_query = match pending_search_path.take() {
@@ -404,20 +403,47 @@ impl<'a> TabSession<'a> {
     }
 }
 
-/// Whether a Manual commit run must start the session's transaction: none is
-/// open, and its first statement does not open one itself, which keeps a
+/// Whether a Manual commit run must start the session's transaction before
+/// `query`: none is open, and `query` does not open one itself, which keeps a
 /// typed `BEGIN ISOLATION LEVEL SERIALIZABLE` in effect.
-fn starts_manual_transaction(
-    manual_commit: bool,
-    in_transaction: bool,
-    queries: &[String],
-) -> bool {
-    manual_commit
-        && !in_transaction
-        && queries
-            .first()
-            .is_some_and(|query| transaction_effect(query) != TransactionEffect::Opens)
+fn starts_manual_transaction(manual_commit: bool, in_transaction: bool, query: &str) -> bool {
+    manual_commit && !in_transaction && transaction_effect(query) != TransactionEffect::Opens
 }
+
+/// Start a Manual commit transaction, with the run's `search_path` if it has
+/// not been applied yet. On a direct connection the path is a session
+/// setting set before `BEGIN`; on a transaction-mode pooler a statement
+/// outside the transaction may reach another backend, so it is set inside it
+/// with `SET LOCAL`.
+async fn begin_manual_transaction(
+    pg_client: &PgClient,
+    conn_params: &ConnectionParams,
+    search_path: Option<&str>,
+) -> Result<(), String> {
+    let pooler = conn_params.is_transaction_pooler();
+    if let Some(schema) = search_path.filter(|_| !pooler) {
+        apply_search_path(pg_client, schema).await?;
+    }
+    pg_client.batch_execute("BEGIN").await.map_err(|e| {
+        format!(
+            "Failed to start the transaction: {}",
+            client::format_pg_error(&e)
+        )
+    })?;
+    if let Some(schema) = search_path.filter(|_| pooler) {
+        apply_search_path_local(pg_client, schema).await?;
+    }
+    Ok(())
+}
+
+/// A Manual commit request without a `session_id` would run in autocommit
+/// while the editor offers Rollback: refused instead.
+fn manual_commit_without_session(params: &Value) -> bool {
+    params.get("manual_commit").and_then(Value::as_bool) == Some(true)
+        && params.get("session_id").and_then(Value::as_str).is_none()
+}
+
+const MANUAL_COMMIT_NEEDS_SESSION: &str = "manual_commit requires a session_id";
 
 /// Commit the session's transaction and release its connection, for the
 /// editor's Commit button (`manual_commit`).

@@ -12,10 +12,10 @@
 
 use super::{
     build_search_path_sql, error_aborts_open_txn_inner, in_transaction_after_outcome,
-    raw_explain_output, reads_only, returns_result_set, sets_session_local_state,
-    should_short_circuit_on_prepare_err, starts_manual_transaction, strip_leading_sql_comments,
-    supports_trailing_limit_clause, transaction_effect, travels_with_search_path, TabSession,
-    TransactionEffect, PREPEND_SEARCH_PATH_SQL,
+    manual_commit_without_session, raw_explain_output, reads_only, returns_result_set,
+    sets_session_local_state, should_short_circuit_on_prepare_err, starts_manual_transaction,
+    strip_leading_sql_comments, supports_trailing_limit_clause, transaction_effect,
+    travels_with_search_path, TabSession, TransactionEffect, PREPEND_SEARCH_PATH_SQL,
 };
 use crate::models::ConnectionParams;
 
@@ -915,14 +915,14 @@ fn strip_leading_sql_comments_ends_a_line_comment_at_a_carriage_return() {
 
 #[test]
 fn a_manual_commit_run_starts_the_transaction_only_when_none_is_open() {
-    let update = ["UPDATE t SET a = 1".to_string()];
-    assert!(starts_manual_transaction(true, false, &update));
+    let update = "UPDATE t SET a = 1";
+    assert!(starts_manual_transaction(true, false, update));
     assert!(
-        !starts_manual_transaction(true, true, &update),
+        !starts_manual_transaction(true, true, update),
         "the pinned transaction continues"
     );
     assert!(
-        !starts_manual_transaction(false, false, &update),
+        !starts_manual_transaction(false, false, update),
         "auto-commit is unchanged"
     );
 }
@@ -930,10 +930,25 @@ fn a_manual_commit_run_starts_the_transaction_only_when_none_is_open() {
 #[test]
 fn a_typed_begin_opens_the_manual_commit_transaction_itself() {
     // Starting one first would turn this BEGIN into a no-op and lose its isolation level.
-    let begin = ["BEGIN ISOLATION LEVEL SERIALIZABLE".to_string()];
-    assert!(!starts_manual_transaction(true, false, &begin));
-    let commit = ["COMMIT".to_string()];
-    assert!(starts_manual_transaction(true, false, &commit));
+    assert!(!starts_manual_transaction(
+        true,
+        false,
+        "BEGIN ISOLATION LEVEL SERIALIZABLE"
+    ));
+    assert!(starts_manual_transaction(true, false, "COMMIT"));
+}
+
+#[test]
+fn manual_commit_needs_a_session() {
+    assert!(manual_commit_without_session(
+        &serde_json::json!({"query": "UPDATE t SET a = 1", "manual_commit": true})
+    ));
+    assert!(!manual_commit_without_session(
+        &serde_json::json!({"session_id": "tab", "manual_commit": true})
+    ));
+    assert!(!manual_commit_without_session(
+        &serde_json::json!({"query": "SELECT 1"})
+    ));
 }
 
 #[test]

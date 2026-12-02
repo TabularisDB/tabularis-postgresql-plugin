@@ -333,10 +333,16 @@ Manual commit: its statements stay in one transaction until the user clicks
 Commit or Rollback (tabularis#1745).
 
 - A request with `"manual_commit": true` and a `session_id` joins the session's
-  transaction. When none is open, the plugin sends `BEGIN` before the first
-  statement and keeps the connection pinned. A run whose first statement opens
-  the transaction itself (`BEGIN ISOLATION LEVEL SERIALIZABLE`) keeps its own.
-  The `search_path` is set before `BEGIN`, as a session setting.
+  transaction. Before each statement that finds no transaction open, the
+  plugin sends `BEGIN`, so the statements after a failure or a typed `COMMIT`
+  in a batch start a new transaction instead of running in autocommit. The
+  connection stays pinned while the transaction is open. A statement that
+  opens the transaction itself (`BEGIN ISOLATION LEVEL SERIALIZABLE`) keeps
+  its own.
+- `"manual_commit": true` without a `session_id` is refused with `-32602`.
+- The `search_path` is set before `BEGIN`, as a session setting. Behind a
+  transaction-mode pooler it is set inside the transaction with `SET LOCAL`,
+  since a statement outside it may reach another backend.
 - `commit_session` and `rollback_session` (`{ "session_id": "..." }`) end the
   pinned transaction, release the connection and return
   `{ "in_transaction": false }`. A session with no transaction has nothing to
@@ -346,7 +352,11 @@ Commit or Rollback (tabularis#1745).
   connection is only pinned while its transaction is open, so this is the real
   state.
 - A statement that fails inside the transaction rolls it back, as before, and
-  the response reports `in_transaction: false`.
+  the response reports `in_transaction: false`. This includes statements
+  PostgreSQL refuses inside a transaction block, such as `VACUUM` or
+  `CREATE INDEX CONCURRENTLY`.
+- `explain_query` and `execute_read_only_query` do not run in the session, so
+  they do not see the transaction's uncommitted rows.
 
 Requests without `manual_commit` behave as before, and a host that does not
 know the capability never sends it.

@@ -162,7 +162,12 @@ pub async fn end_transaction(session_id: &str, statement: &str) -> Result<(), St
 /// while its transaction is open, so this is the session's real state once
 /// any run in flight has finished.
 pub async fn in_transaction(session_id: &str) -> bool {
-    lock(session_id).await.0.is_some()
+    // Read without creating a slot for an id the plugin never saw.
+    let slot = sessions().lock().await.get(session_id).cloned();
+    match slot {
+        Some(slot) => slot.lock_owned().await.0.is_some(),
+        None => false,
+    }
 }
 
 /// Roll back and release the connection pinned to `session_id`, if any,

@@ -183,3 +183,105 @@ async fn ending_a_session_without_a_transaction_does_nothing() {
         assert_eq!(ended.unwrap(), json!({"in_transaction": false}));
     }
 }
+
+/// Runs `queries` as one Manual commit batch of `session`. Returns each
+/// statement's error, if any, and the transaction state the plugin reports.
+async fn run_manual_batch(session: &str, queries: &[String]) -> (Vec<Option<String>>, bool) {
+    let request = json!({
+        "params": connection(),
+        "queries": queries,
+        "session_id": session,
+        "manual_commit": true,
+    });
+    let reply = call("execute_query_batch", request).await.unwrap();
+    let errors = reply["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|statement| statement["error"].as_str().map(String::from))
+        .collect();
+    (errors, reply["in_transaction"].as_bool().unwrap())
+}
+
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST)"]
+async fn a_statement_after_a_failure_in_a_batch_is_not_committed() {
+    let table = Scratch::new().await;
+    let session = "manual-commit-batch-error";
+    let batch = [
+        format!("UPDATE {} SET v = 5", table.0),
+        "SELECT 1 / 0".to_string(),
+        format!("UPDATE {} SET v = 6", table.0),
+    ];
+
+    let (errors, in_transaction) = run_manual_batch(session, &batch).await;
+
+    assert!(errors[1].is_some(), "the division fails");
+    assert!(in_transaction, "the last UPDATE runs in a new transaction");
+    assert_eq!(
+        table.value_seen_elsewhere().await,
+        json!(0),
+        "nothing after the failure was committed"
+    );
+    call("rollback_session", json!({"session_id": session}))
+        .await
+        .unwrap();
+    assert_eq!(table.value_seen_elsewhere().await, json!(0));
+    table.drop_table().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST)"]
+async fn a_statement_after_a_typed_commit_in_a_batch_waits_for_the_next_commit() {
+    let table = Scratch::new().await;
+    let session = "manual-commit-batch-commit";
+    let batch = [
+        format!("UPDATE {} SET v = 7", table.0),
+        "COMMIT".to_string(),
+        format!("UPDATE {} SET v = 8", table.0),
+    ];
+
+    let (_, in_transaction) = run_manual_batch(session, &batch).await;
+
+    assert!(in_transaction);
+    assert_eq!(table.value_seen_elsewhere().await, json!(7));
+    call("rollback_session", json!({"session_id": session}))
+        .await
+        .unwrap();
+    assert_eq!(table.value_seen_elsewhere().await, json!(7));
+    table.drop_table().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST)"]
+async fn a_failed_commit_reports_the_error_and_ends_the_transaction() {
+    let table = format!("manual_commit_{}", uuid::Uuid::new_v4().simple());
+    run_elsewhere(&format!(
+        "CREATE TABLE {table} (id int, CONSTRAINT one_id UNIQUE (id) DEFERRABLE INITIALLY DEFERRED)"
+    ))
+    .await;
+    let session = "manual-commit-deferred";
+    // The duplicate is only checked at COMMIT.
+    let (inserted, _) = run_manual(session, &format!("INSERT INTO {table} VALUES (1), (1)")).await;
+    inserted.unwrap();
+
+    let committed = call("commit_session", json!({"session_id": session})).await;
+
+    assert!(committed.unwrap_err().contains("one_id"));
+    assert!(!session_state(session).await, "PostgreSQL rolled it back");
+    let count = run_elsewhere(&format!("SELECT count(*)::int FROM {table}")).await;
+    assert_eq!(first_value(&count), json!(0));
+    run_elsewhere(&format!("DROP TABLE {table}")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST)"]
+async fn manual_commit_without_a_session_is_refused() {
+    let request = json!({
+        "params": connection(),
+        "query": "SELECT 1",
+        "manual_commit": true,
+    });
+    let refused = call("execute_query", request).await.unwrap_err();
+    assert!(refused.contains("session_id"), "{refused}");
+}
