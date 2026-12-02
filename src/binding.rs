@@ -49,6 +49,11 @@ pub struct BindOptions<'a> {
     /// OID and varies per installation. `None` when the column isn't
     /// hstore, or resolution failed (surfaced as an error at bind time).
     pub hstore_oid: Option<u32>,
+    /// `character_maximum_length` of the target column, used to construct the
+    /// correct `bit(n)` / `varbit(n)` CAST when the column type is `bit` or
+    /// `varbit` and the value needs an explicit cast (#222). `None` when the
+    /// column isn't a fixed-length bit type or the length wasn't discovered.
+    pub char_max_len: Option<i64>,
 }
 
 const USE_DEFAULT_SENTINEL: &str = "__USE_DEFAULT__";
@@ -197,10 +202,17 @@ pub fn bind_pg_value(
         }),
         Value::Array(arr) => {
             let literal = json_array_to_pg_literal(&arr)?;
-            Ok(BoundValue {
-                sql: literal,
-                param: None,
-            })
+            let sql = if let Some(bt) = base_type.as_deref() {
+                if let Some(elem) = bt.strip_prefix('_') {
+                    let cast_type = format!("{}[]", elem.to_lowercase());
+                    format!("CAST({literal} AS {cast_type})")
+                } else {
+                    literal
+                }
+            } else {
+                literal
+            };
+            Ok(BoundValue { sql, param: None })
         }
         Value::Object(_) => Err("Cannot bind a JSON object to a non-JSON column".to_string()),
     }
@@ -322,6 +334,30 @@ fn bind_pg_string(
     if let Some(bt) = base_type {
         if let Some(bound) = bind_pg_vector_string(s, bt) {
             return bound;
+        }
+    }
+
+    // 3.4. bit(n) / varbit(n) — the explicit CAST must include the length:
+    // `CAST($N AS bit)` defaults to `bit(1)`, truncating a wider value
+    // silently (#222). When `char_max_len` is known, emit
+    // `CAST($N AS bit(n))` / `CAST($N AS varbit(n))` instead. Falls through
+    // to the generic CAST (step 3.5) when the length is unknown.
+    if let Some(bt) = base_type {
+        let is_bit = bt == "BIT" || bt == "VARBIT" || bt == "BIT VARYING";
+        if is_bit {
+            if let Some(len) = options.char_max_len {
+                if len > 0 {
+                    let cast_type = if bt == "BIT" {
+                        format!("bit({len})")
+                    } else {
+                        format!("varbit({len})")
+                    };
+                    return Ok(BoundValue {
+                        sql: format!("CAST(${placeholder_idx} AS {cast_type})"),
+                        param: Some((Box::new(s.to_string()), Type::TEXT)),
+                    });
+                }
+            }
         }
     }
 

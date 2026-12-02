@@ -67,7 +67,7 @@ async fn exec_insert(
 
     for (col_name, val) in entries {
         cols.push(format!("\"{}\"", col_name.replace('"', "\"\"")));
-        let column_type = column_types.get(&col_name).map(String::as_str);
+        let column_type = column_types.get(&col_name).map(|i| i.type_name.as_str());
         // get_column_types_map already unfolds 'USER-DEFINED' to the real
         // udt_name, so hstore columns report as plain "hstore" here.
         let hstore_oid = if column_type == Some("hstore") {
@@ -82,6 +82,7 @@ async fn exec_insert(
             enum_type: enum_types.get(&col_name).map(String::as_str),
             allow_default: false,
             hstore_oid,
+            char_max_len: column_types.get(&col_name).and_then(|i| i.char_max_len),
         };
         let bound = bind_pg_value(val, placeholder_idx, &options)?;
         sql_fragments.push(bound.sql);
@@ -152,18 +153,19 @@ async fn exec_update(
         .unwrap_or_default();
 
     let options = BindOptions {
-        column_type: column_types.get(col_name).map(String::as_str),
+        column_type: column_types.get(col_name).map(|i| i.type_name.as_str()),
         enum_type: enum_types.get(col_name).map(String::as_str),
         allow_default: true,
         // get_column_types_map already unfolds 'USER-DEFINED' to the real
         // udt_name, so hstore columns report as plain "hstore" here.
-        hstore_oid: if column_types.get(col_name).map(String::as_str) == Some("hstore") {
+        hstore_oid: if column_types.get(col_name).map(|i| i.type_name.as_str()) == Some("hstore") {
             client::get_hstore_oid_for_column(conn_params, schema, table, col_name)
                 .await
                 .unwrap_or(None)
         } else {
             None
         },
+        char_max_len: column_types.get(col_name).and_then(|i| i.char_max_len),
     };
     let bound = bind_pg_value(new_val, 1, &options)?;
 
@@ -174,7 +176,14 @@ async fn exec_update(
         placeholder_idx = 2;
     }
 
-    let (predicate, pk_params) = build_pk_map_predicate(pk_map, &column_types, placeholder_idx)?;
+    let (predicate, pk_params) = build_pk_map_predicate(
+        pk_map,
+        &column_types
+            .iter()
+            .map(|(k, v)| (k.clone(), v.type_name.clone()))
+            .collect(),
+        placeholder_idx,
+    )?;
     owned_params.extend(pk_params);
 
     let query = format!(
@@ -230,8 +239,14 @@ async fn exec_delete(
             log::warn!("Failed to load PostgreSQL column types for {schema}.{table}: {error}; row matching may fail");
             Default::default()
         });
+    // build_pk_map_predicate expects a name -> type-name map; project
+    // ColumnTypeInfo down to just the type_name string.
+    let column_type_names: std::collections::HashMap<String, String> = column_types
+        .iter()
+        .map(|(k, v)| (k.clone(), v.type_name.clone()))
+        .collect();
 
-    let (predicate, owned_params) = build_pk_map_predicate(pk_map, &column_types, 1)?;
+    let (predicate, owned_params) = build_pk_map_predicate(pk_map, &column_type_names, 1)?;
 
     let query = format!("DELETE FROM {} WHERE {}", qualified, predicate);
 
