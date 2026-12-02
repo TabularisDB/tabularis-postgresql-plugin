@@ -119,7 +119,7 @@ async fn fetch_table_columns(
                 WHEN c.data_type = 'USER-DEFINED' THEN c.udt_name::text
                 ELSE c.data_type::text
             END AS data_type,
-            format_type(a.atttypid, a.atttypmod)::text AS type_name,
+            t.typname AS type_name,
             a.atttypid::oid AS oid,
             c.is_nullable::text,
             c.column_default::text,
@@ -152,6 +152,7 @@ async fn fetch_table_columns(
         JOIN pg_namespace n ON n.nspname = c.table_schema
         JOIN pg_class pc ON pc.relnamespace = n.oid AND pc.relname = c.table_name
         JOIN pg_attribute a ON a.attrelid = pc.oid AND a.attname = c.column_name
+        JOIN pg_type t ON t.oid = a.atttypid
         LEFT JOIN pg_description d
             ON d.objoid = pc.oid
             AND d.classoid = 'pg_class'::regclass
@@ -266,10 +267,10 @@ fn row_to_table_column(r: &tokio_postgres::Row) -> Value {
     let name: String = r.try_get("column_name").unwrap_or_default();
     let raw_data_type: String = r.try_get("data_type").unwrap_or_default();
     // The canonical PostgreSQL type name (e.g. `numeric`, `timestamptz`,
-    // `int8`) from `pg_catalog.format_type` — the same string `read_rows`
-    // reports via `Type::name()`, so the host has one type vocabulary for both
-    // the row data and the column metadata (#214 item 2). May be NULL only if
-    // the row came from a query that didn't select it.
+    // `int8`) from `pg_type.typname` — the same string `read_rows` reports via
+    // `Type::name()`, so the host has one type vocabulary for both the row data
+    // and the column metadata (#214 item 2). May be NULL only if the row came
+    // from a query that didn't select it (e.g. a LEFT JOIN miss).
     let type_name: Option<String> = r.try_get("type_name").ok().flatten();
     let oid: Option<u32> = r.try_get("oid").ok().flatten();
     let enum_values: Option<String> = r.try_get("enum_values").ok().flatten();
@@ -635,7 +636,7 @@ pub async fn get_view_columns(id: Value, params: &Value) -> Value {
                 WHEN c.data_type = 'USER-DEFINED' THEN c.udt_name::text
                 ELSE c.data_type::text
             END AS data_type,
-            format_type(a.atttypid, a.atttypmod)::text AS type_name,
+            t.typname AS type_name,
             a.atttypid::oid AS oid,
             c.is_nullable::text,
             c.column_default::text,
@@ -666,7 +667,13 @@ pub async fn get_view_columns(id: Value, params: &Value) -> Value {
         FROM information_schema.columns c
         JOIN pg_namespace n ON n.nspname = c.table_schema
         JOIN pg_class pc ON pc.relnamespace = n.oid AND pc.relname = c.table_name
-        JOIN pg_attribute a ON a.attrelid = pc.oid AND a.attname = c.column_name
+        -- LEFT JOINs: a view column whose pg_attribute row is temporarily absent
+        -- (foreign-table backing, mid-ALTER edge case) must not silently drop
+        -- the column from the result — `type`/`oid` come back NULL instead
+        -- (#214 review finding). The table/batch paths already had this join
+        -- pre-PR; the view path is new in #216.
+        LEFT JOIN pg_attribute a ON a.attrelid = pc.oid AND a.attname = c.column_name
+        LEFT JOIN pg_type t ON t.oid = a.atttypid
         WHERE c.table_schema = $1 AND c.table_name = $2
         ORDER BY c.ordinal_position
     "#;
@@ -796,11 +803,13 @@ pub async fn get_materialized_view_columns(id: Value, params: &Value) -> Value {
         SELECT
             a.attname AS column_name,
             format_type(a.atttypid, a.atttypmod) AS data_type,
+            t.typname AS type_name,
             a.atttypid::oid AS oid,
             a.attnotnull AS not_null
         FROM pg_attribute a
         JOIN pg_class c ON c.oid = a.attrelid
         JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_type t ON t.oid = a.atttypid
         WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'm'
           AND a.attnum > 0 AND NOT a.attisdropped
         ORDER BY a.attnum
@@ -813,6 +822,7 @@ pub async fn get_materialized_view_columns(id: Value, params: &Value) -> Value {
                 .map(|r| {
                     let name: String = r.try_get("column_name").unwrap_or_default();
                     let data_type: String = r.try_get("data_type").unwrap_or_default();
+                    let type_name: Option<String> = r.try_get("type_name").ok().flatten();
                     let oid: Option<u32> = r.try_get("oid").ok().flatten();
                     let not_null: bool = r.try_get("not_null").unwrap_or(false);
                     let mut col = json!({
@@ -822,13 +832,16 @@ pub async fn get_materialized_view_columns(id: Value, params: &Value) -> Value {
                         "is_nullable": !not_null,
                         "is_auto_increment": false,
                     });
-                    // `format_type` already produces the canonical name, so
-                    // `type` mirrors `data_type` here; add `oid` too so the
-                    // host has one vocabulary across tables/views/matviews
-                    // (#214 item 2).
-                    col.as_object_mut()
-                        .unwrap()
-                        .insert("type".to_string(), json!(data_type));
+                    // `type` uses `pg_type.typname` (the short internal name,
+                    // e.g. `numeric`, `int8`) matching `read_rows`'
+                    // `Type::name()` — NOT `data_type` (which is `format_type`
+                    // output, e.g. `numeric(38,10)`). One vocabulary across
+                    // tables/views/matviews (#214 item 2 + review finding).
+                    if let Some(tn) = type_name {
+                        col.as_object_mut()
+                            .unwrap()
+                            .insert("type".to_string(), json!(tn));
+                    }
                     if let Some(oid) = oid {
                         col.as_object_mut()
                             .unwrap()
@@ -1301,7 +1314,7 @@ async fn fetch_all_columns(
                 WHEN c.data_type = 'USER-DEFINED' THEN c.udt_name::text
                 ELSE c.data_type::text
             END AS data_type,
-            format_type(a.atttypid, a.atttypmod)::text AS type_name,
+            t.typname AS type_name,
             a.atttypid::oid AS oid,
             c.is_nullable::text,
             c.column_default::text,
@@ -1334,6 +1347,7 @@ async fn fetch_all_columns(
         JOIN pg_namespace n ON n.nspname = c.table_schema
         JOIN pg_class pc ON pc.relnamespace = n.oid AND pc.relname = c.table_name
         JOIN pg_attribute a ON a.attrelid = pc.oid AND a.attname = c.column_name
+        JOIN pg_type t ON t.oid = a.atttypid
         LEFT JOIN pg_description d
             ON d.objoid = pc.oid
             AND d.classoid = 'pg_class'::regclass

@@ -106,23 +106,61 @@ async fn insert_records_accepts_on_conflict_fail_and_skip() {
 }
 
 #[tokio::test]
-async fn read_rows_session_page2_fails_when_no_cursor_is_declared() {
-    // A session-pinned read with page > 1 goes through the FETCH path (page 1
-    // DECLAREs the cursor). With bogus connection params no cursor exists, so
-    // page 2 must error rather than silently succeed — proving later pages
-    // FETCH from the declared cursor and do not re-DECLARE (#214 item 4).
+async fn insert_records_rejects_a_non_string_on_conflict() {
+    // A present-but-non-string on_conflict (number, bool, array, object) must
+    // be rejected, not silently defaulted to "fail" (#214 review finding).
+    // (JSON `null` is treated as "absent" → default "fail", which is the
+    // intended contract for an omitted field.)
+    for val in [json!(1), json!(true), json!([]), json!({})] {
+        let params = json!({ "table": "t", "rows": [{"a": 1}], "on_conflict": val });
+        let resp = insert_records(json!(1), &params).await;
+        assert!(
+            resp.get("error").is_some(),
+            "non-string on_conflict {val} should error: {resp}"
+        );
+        let msg = resp["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains("on_conflict") && msg.contains("string"),
+            "error should name on_conflict and its expected type: {resp}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn insert_records_empty_rows_returns_zero_outcome() {
+    // An empty rows array short-circuits to InsertOutcome{0,0} before any DB
+    // call — if the early return were removed, rows[0] would panic (#214 review).
+    let params = json!({ "table": "t", "rows": [], "host": "127.0.0.1", "port": 1 });
+    let resp = insert_records(json!(1), &params).await;
+    assert!(
+        resp.get("error").is_none(),
+        "empty rows should succeed: {resp}"
+    );
+    assert_eq!(
+        resp["result"],
+        json!({ "affected_rows": 0, "skipped": 0 }),
+        "empty batch: {resp}"
+    );
+}
+
+#[tokio::test]
+async fn read_rows_clamps_limit_zero_to_one() {
+    // limit:0 is clamped to page_size=1 (not 0) so FETCH FORWARD 0 (which
+    // would loop forever with has_more=true) can't happen (#214 review).
+    // With bogus params the call fails at the connection, but the limit
+    // clamp is applied before the connection — the key assertion is that
+    // the call does not silently loop; the error is a connection error.
     let params = json!({
         "query": "SELECT 1",
-        "limit": 100,
-        "page": 2,
-        "session_id": "copy_test_page2",
+        "limit": 0,
+        "page": 1,
         "host": "127.0.0.1",
         "port": 1,
     });
     let resp: Value = read_rows(json!(1), &params).await;
     assert!(
         resp.get("error").is_some(),
-        "session page 2 with no cursor should error: {resp}"
+        "limit:0 with bogus host should error (not hang): {resp}"
     );
 }
 

@@ -280,6 +280,39 @@ fn pg_numeric_rejects_truncated_wire() {
     assert!(PgNumeric::from_sql(&Type::NUMERIC, &bytes).is_err());
 }
 
+/// A base-10000 digit group >= 10000 must be rejected, not silently emit
+/// non-digit ASCII chars (e.g. (b'0'+10)=':') into the output (#214 review).
+#[test]
+fn pg_numeric_rejects_digit_group_above_base_range() {
+    let bytes = numeric_wire_bytes(1, 0, 0x0000, 0, &[10000]);
+    assert!(PgNumeric::from_sql(&Type::NUMERIC, &bytes).is_err());
+}
+
+/// An unrecognized special sign (0xE000 — top bits set but not NaN/PINF/NINF)
+/// must error, not silently decode to "NaN" (#214 review).
+#[test]
+fn pg_numeric_rejects_unrecognized_special_sign() {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&0u16.to_be_bytes()); // ndigits = 0
+    bytes.extend_from_slice(&0i16.to_be_bytes()); // weight = 0
+    bytes.extend_from_slice(&0xE000u16.to_be_bytes()); // sign = 0xE000
+    bytes.extend_from_slice(&0u16.to_be_bytes()); // dscale = 0
+    assert!(PgNumeric::from_sql(&Type::NUMERIC, &bytes).is_err());
+}
+
+/// An unrecognized non-special sign (0x2000 — not 0x0000/0x4000/special) must
+/// error, not silently decode as positive (#214 review).
+#[test]
+fn pg_numeric_rejects_unrecognized_non_special_sign() {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&1u16.to_be_bytes()); // ndigits = 1
+    bytes.extend_from_slice(&0i16.to_be_bytes()); // weight = 0
+    bytes.extend_from_slice(&0x2000u16.to_be_bytes()); // sign = 0x2000
+    bytes.extend_from_slice(&0u16.to_be_bytes()); // dscale = 0
+    bytes.extend_from_slice(&42u16.to_be_bytes()); // digits = [42]
+    assert!(PgNumeric::from_sql(&Type::NUMERIC, &bytes).is_err());
+}
+
 fn hstore_type() -> Type {
     Type::new(
         "hstore".to_string(),

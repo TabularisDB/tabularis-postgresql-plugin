@@ -191,15 +191,17 @@ fn extract_simple_kind(col_type: &Type, row: &Row, index: usize) -> JsonValue {
 }
 
 /// Lossless extraction for the table-copy read path (`read_rows`). Parallel to
-/// [`extract_value`], but the four display-lossy scalar types (TIME,
-/// TIMESTAMP, TIMESTAMPTZ, BYTEA) use full-precision decoders: TIME/TIMESTAMP
-/// keep fractional seconds, TIMESTAMPTZ keeps the `+00:00` offset, and BYTEA
-/// is base64-encoded in full (not the 10 KB preview). All other scalar types
-/// delegate to [`extract_simple_kind`] (already lossless: NUMERIC, INT, FLOAT,
-/// JSON, UUID, BOOL, TEXT, enum, DATE, TIMETZ, INTERVAL, etc.). Arrays, ranges,
-/// composites, and multiranges delegate to [`extract_value`] — temporal values
-/// nested in those stay lossy in this PR (documented limitation; the copy
-/// acceptance criteria are all scalar columns).
+/// [`extract_value`], but the display-lossy scalar types use full-precision
+/// decoders: TIME/TIMESTAMP keep fractional seconds, TIMESTAMPTZ keeps the
+/// `+00:00` offset, BYTEA is base64-encoded in full (not the 10 KB preview),
+/// and NUMERIC is decoded from its base-10000 wire bytes via [`PgNumeric`]
+/// (the display path's `rust_decimal::Decimal` is 96-bit and cannot represent
+/// wide values or `NaN`). All other scalar types delegate to
+/// [`extract_simple_kind`] (already lossless: INT, FLOAT, JSON, UUID, BOOL,
+/// TEXT, enum, DATE, TIMETZ, INTERVAL, etc.). Arrays, ranges, composites, and
+/// multiranges delegate to [`extract_value`] — temporal values nested in those
+/// stay lossy in this PR (documented limitation; the copy acceptance criteria
+/// are all scalar columns).
 pub fn extract_value_lossless(row: &Row, index: usize) -> JsonValue {
     let col_type = row.columns()[index].type_().clone();
 
@@ -211,8 +213,9 @@ pub fn extract_value_lossless(row: &Row, index: usize) -> JsonValue {
     }
 }
 
-/// The lossless `Kind::Simple` bucket: overrides the four display-lossy arms
-/// and delegates the rest to [`extract_simple_kind`].
+/// The lossless `Kind::Simple` bucket: overrides the five display-lossy arms
+/// (TIME, TIMESTAMP, TIMESTAMPTZ, BYTEA, NUMERIC) and delegates the rest to
+/// [`extract_simple_kind`].
 fn extract_simple_kind_lossless(col_type: &Type, row: &Row, index: usize) -> JsonValue {
     match *col_type {
         ref t if *t == Type::TIME => try_extract::<PgTimeFull>(row, index, JsonValue::from),
@@ -1153,19 +1156,39 @@ impl<'a> FromSql<'a> for PgNumeric {
 
         // Specials (NaN, ±Infinity): `numeric_out` returns the bare string;
         // dscale is ignored. A value whose sign has the special high bits is a
-        // special regardless of its digit array.
+        // special regardless of its digit array. An unrecognized special sign
+        // (e.g. 0xE000) is an error, not a silent "NaN" — a corrupted/
+        // non-canonical wire payload must not fabricate a value (#214 review).
         if (sign & NUMERIC_SPECIAL) == NUMERIC_SPECIAL {
             return Ok(Self(match sign {
                 NUMERIC_NAN => "NaN".to_string(),
                 NUMERIC_PINF => "Infinity".to_string(),
                 NUMERIC_NINF => "-Infinity".to_string(),
-                _ => "NaN".to_string(),
+                _ => {
+                    return Err(format!("PgNumeric: unrecognized special sign 0x{sign:04X}").into())
+                }
             }));
+        }
+        // A non-special sign other than 0x0000 (positive) or 0x4000 (negative)
+        // is not defined by PostgreSQL's numeric wire format — reject it
+        // rather than silently decoding as positive (#214 review finding).
+        if sign != 0x0000 && sign != NUMERIC_NEG {
+            return Err(format!("PgNumeric: unrecognized sign 0x{sign:04X}").into());
         }
 
         let mut digits = Vec::with_capacity(ndigits as usize);
         for _ in 0..ndigits {
-            digits.push(two(&mut cur)?);
+            let dig = two(&mut cur)?;
+            // Each base-10000 group must be 0..=9999. A group >= 10000 would
+            // make the digit-extraction arithmetic emit non-digit ASCII chars
+            // (e.g. (b'0' + 10) = ':') into the output — reject it instead of
+            // silently producing garbage (#214 review finding).
+            if dig > 9999 {
+                return Err(
+                    format!("PgNumeric: digit group {dig} exceeds base-10000 range").into(),
+                );
+            }
+            digits.push(dig);
         }
 
         // Reproduce `get_str_from_var` (PostgreSQL 16, `DEC_DIGITS == 4`).

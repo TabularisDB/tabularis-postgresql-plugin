@@ -288,6 +288,41 @@ mod bind_pg_value_tests {
         assert_eq!(pg_type, tokio_postgres::types::Type::TEXT);
     }
 
+    /// `looks_like_numeric_literal` must reject non-numeric garbage for a
+    /// NUMERIC column (the guard's whole purpose — keeps the PK-path's
+    /// client-side rejection) (#214 review finding: this was untested).
+    #[test]
+    fn numeric_column_rejects_non_numeric_garbage() {
+        let options = BindOptions {
+            column_type: Some("numeric"),
+            enum_type: None,
+            allow_default: false,
+            hstore_oid: None,
+        };
+        assert!(bind_pg_value(json!("abc"), 1, &options).is_err());
+        assert!(bind_pg_value(json!("1.2.3"), 1, &options).is_err());
+        assert!(bind_pg_value(json!("1e"), 1, &options).is_err());
+    }
+
+    /// `looks_like_numeric_literal` edge forms that ARE valid numeric
+    /// literals and must bind (not be rejected) (#214 review finding).
+    #[test]
+    fn numeric_column_accepts_edge_form_numeric_literals() {
+        let options = BindOptions {
+            column_type: Some("numeric"),
+            enum_type: None,
+            allow_default: false,
+            hstore_oid: None,
+        };
+        // Exponent form.
+        assert!(bind_pg_value(json!("1e10"), 1, &options).is_ok());
+        assert!(bind_pg_value(json!("1.5e-3"), 1, &options).is_ok());
+        // Leading + sign.
+        assert!(bind_pg_value(json!("+5"), 1, &options).is_ok());
+        // Fraction-only, no integer digits (.5 → valid PostgreSQL numeric).
+        assert!(bind_pg_value(json!(".5"), 1, &options).is_ok());
+    }
+
     #[test]
     fn timestamp_column_string_binds_with_timestamp_cast() {
         let options = BindOptions {
@@ -679,10 +714,13 @@ mod bind_pk_value_tests {
 
     #[test]
     fn numeric_column_string_value_casts_to_numeric() {
+        // After the always-TEXT+CAST fix (#214 review), small numerics bind the
+        // exact string as Type::TEXT (not Type::NUMERIC via Decimal) — avoiding
+        // Decimal's silent rounding on high-scale values. The SQL is the same.
         let bound = bind_pk_value(&json!("1500.00"), 2, Some("numeric")).unwrap();
         assert_eq!(bound.sql, "CAST($2 AS numeric)");
         let (_, pg_type) = bound.param.unwrap();
-        assert_eq!(pg_type, tokio_postgres::types::Type::NUMERIC);
+        assert_eq!(pg_type, tokio_postgres::types::Type::TEXT);
     }
 
     #[test]

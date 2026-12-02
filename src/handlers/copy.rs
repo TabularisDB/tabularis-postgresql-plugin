@@ -66,7 +66,14 @@ pub async fn read_rows(id: Value, params: &Value) -> Value {
         .get("limit")
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
-        .unwrap_or(DEFAULT_PAGE_SIZE);
+        .unwrap_or(DEFAULT_PAGE_SIZE)
+        // Floor at 1: `FETCH FORWARD 0` is a no-op that returns 0 rows, and
+        // the cursor `has_more = rows.len() >= page_size` rule would be
+        // permanently `0 >= 0 = true` → infinite empty-page loop. The one-shot
+        // path's `has_more = rows.len() > page_size` happens to terminate at
+        // 0, but `LIMIT 0` is still a nonsensical request; reject it here for
+        // both paths (#214 review finding).
+        .max(1);
     let schema = params
         .get("schema")
         .and_then(Value::as_str)
@@ -167,13 +174,13 @@ async fn run_one_shot(
     result
 }
 
-/// Session-pinned snapshot read: the first call (`page == 1`) opens a
-/// `REPEATABLE READ READ ONLY` transaction on a pinned connection and
-/// `DECLARE`s a `NO SCROLL` server-side cursor from the host's `query`, then
-/// `FETCH FORWARD <page_size>`s. Subsequent pages reuse the pinned connection
-/// and `FETCH FORWARD <page_size>` from the same cursor. The cursor lives and
-/// dies with the pinned transaction, so `release_session` (ROLLBACK) drops it
-/// with no explicit `CLOSE`.
+/// Session-pinned snapshot read: the first call for a session (no connection
+/// was already pinned) opens a `REPEATABLE READ READ ONLY` transaction on a
+/// pinned connection and `DECLARE`s a `NO SCROLL` server-side cursor from the
+/// host's `query`, then `FETCH FORWARD <page_size>`s. Subsequent pages — and
+/// retried `page=1` calls — reuse the pinned connection and `FETCH FORWARD`
+/// from the same cursor. The cursor lives and dies with the pinned transaction,
+/// so `release_session` (ROLLBACK) drops it with no explicit `CLOSE`.
 ///
 /// A cursor is linear in the table size (one scan, no `OFFSET` re-read) and
 /// gives one stable row order — unlike the `LIMIT/OFFSET` paging the one-shot
@@ -197,6 +204,7 @@ async fn run_snapshot(
 ) -> Result<Value, String> {
     let mut slot = session::lock(&session_id).await;
     let pinned = slot.take();
+    let pinned_was_none = pinned.is_none();
 
     let cancel_guard = crate::cancel::CancelGuard::reserve(id.as_u64());
 
@@ -222,25 +230,42 @@ async fn run_snapshot(
         }
     };
 
-    // Page 1 declares the cursor (after the optional `SET LOCAL search_path`,
-    // which must precede DECLARE so the query resolves names under it). Later
-    // pages skip both — the cursor and search_path are already in effect.
-    let is_first_page = page <= 1;
-    if is_first_page {
+    // The cursor is declared once, on the first call for this session (when no
+    // connection was already pinned). Keying off `pinned.is_none()` — not the
+    // client-supplied `page` number — means a retried/duplicate `page=1` call
+    // that finds an already-pinned connection reuses the existing cursor via
+    // FETCH instead of re-DECLAREing (which would error "cursor already exists"
+    // and tear down the live snapshot) (#214 review finding).
+    let needs_declare = pinned_was_none;
+    // `schema` (SET LOCAL search_path) must run before DECLARE so the query
+    // resolves names under it. Skip on later pages — already in effect.
+    if needs_declare {
         if let Some(schema) = &schema {
             if let Err(e) = apply_search_path_local(&pg_client, schema).await {
+                // Drop the cancel guard BEFORE cleanup so a re-sent cancel
+                // can't interrupt the ROLLBACK itself (the guard's registered
+                // action would fire pg_cancel_backend at this connection).
+                drop(cancel_guard);
                 cleanup_on_error(&pg_client, true).await;
                 return Err(e);
             }
         }
         let cursor = cursor_name(&session_id);
-        // `NO SCROLL`: forward-only, so PostgreSQL can pick a linear plan and
-        // the host can't accidentally `FETCH BACKWARD` (which a snapshot cursor
-        // might not allow anyway). The query is wrapped in parentheses so a
-        // trailing clause on the host's `query` (e.g. `ORDER BY`) binds to the
-        // subquery, not to the cursor declaration.
-        let declare = format!("DECLARE {cursor} NO SCROLL CURSOR FOR ({query})");
-        if let Err(e) = pg_client.batch_execute(&declare).await {
+        // Trim a trailing ';' so `DECLARE ... FOR (query;)` doesn't produce a
+        // dangling-`)` syntax error. `build_paginated_query` does this for the
+        // one-shot path; the cursor path must too (#214 review finding).
+        let trimmed_query = query.trim_end_matches(';');
+        // `NO SCROLL`: forward-only, so PostgreSQL can pick a linear plan. The
+        // query is wrapped in parentheses so a trailing clause (e.g. `ORDER BY`)
+        // binds to the subquery, not the cursor declaration. Sent via
+        // `query_typed` (the extended protocol), NOT `batch_execute` (the simple
+        // query protocol), so a multi-statement `query` fails the same way the
+        // one-shot path rejects it ("cannot insert multiple commands into a
+        // prepared statement") — restoring the single-statement invariant the
+        // session path lost when it switched to a cursor DECLARE (#214 review).
+        let declare = format!("DECLARE {cursor} NO SCROLL CURSOR FOR ({trimmed_query})");
+        if let Err(e) = pg_client.query_typed(&declare, &[]).await {
+            drop(cancel_guard);
             cleanup_on_error(&pg_client, true).await;
             return Err(format!(
                 "read_rows: DECLARE cursor failed: {}",
@@ -252,20 +277,15 @@ async fn run_snapshot(
     let cursor = cursor_name(&session_id);
     match fetch_cursor(&pg_client, &cursor, page, page_size).await {
         Ok(result) => {
-            // Keep the connection pinned for the next page. `DROP` of the
-            // `CancelGuard` detaches the cancel registration.
             drop(cancel_guard);
             slot.pin(pg_client);
             Ok(result)
         }
         Err(e) => {
-            // A transaction is always open on this path: the first page
-            // opened BEGIN, and subsequent pages reuse a pinned connection
-            // whose transaction is still open from page 1. ROLLBACK closes the
-            // cursor too; do NOT re-pin (an aborted transaction would strand
-            // the 25P02 cascade for the next page).
-            cleanup_on_error(&pg_client, true).await;
+            // Drop the cancel guard BEFORE cleanup so a re-sent cancel can't
+            // interrupt the ROLLBACK (#214 review finding).
             drop(cancel_guard);
+            cleanup_on_error(&pg_client, true).await;
             Err(e)
         }
     }
@@ -476,15 +496,31 @@ pub async fn insert_records(id: Value, params: &Value) -> Value {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let on_conflict = match params.get("on_conflict").and_then(Value::as_str) {
-        None | Some("fail") => OnConflict::Fail,
-        Some("skip") => OnConflict::Skip,
+    // `on_conflict`: a present-but-non-string value (null, number, bool) must
+    // be rejected, not silently defaulted — `as_str()` returns `None` for those
+    // just as for an absent key, so distinguish the two (#214 review finding).
+    let on_conflict = match params.get("on_conflict") {
+        None | Some(Value::Null) => OnConflict::Fail,
+        Some(Value::String(s)) => match s.as_str() {
+            "fail" => OnConflict::Fail,
+            "skip" => OnConflict::Skip,
+            other => {
+                return crate::rpc::error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "insert_records: 'on_conflict' must be \"fail\" or \"skip\", got {other:?}"
+                    ),
+                );
+            }
+        },
         Some(other) => {
             return crate::rpc::error_response(
                 id,
                 -32602,
                 &format!(
-                    "insert_records: 'on_conflict' must be \"fail\" or \"skip\", got {other:?}"
+                    "insert_records: 'on_conflict' must be a string \"fail\" or \"skip\", got {}",
+                    type_of_value(other)
                 ),
             );
         }
@@ -493,6 +529,19 @@ pub async fn insert_records(id: Value, params: &Value) -> Value {
     match exec_insert_batch(&conn_params, table, &rows, schema, on_conflict).await {
         Ok(outcome) => crate::rpc::ok_response(id, json!(outcome)),
         Err(e) => crate::rpc::error_response(id, -32603, &e),
+    }
+}
+
+/// One-word JSON type name for a `Value`, used in `on_conflict` validation
+/// error messages (#214 review finding).
+fn type_of_value(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
     }
 }
 
@@ -723,4 +772,35 @@ async fn build_and_execute_chunks(
     }
 
     Ok((affected, skipped))
+}
+
+#[cfg(test)]
+mod cursor_name_tests {
+    use super::cursor_name;
+
+    #[test]
+    fn strips_non_alphanumeric_characters() {
+        // A session_id with SQL-meaningful chars (`;`, space, `"`) must be
+        // sanitized to `[A-Za-z0-9_]` so the cursor name is a safe identifier.
+        let name = cursor_name("a;b c\"d");
+        assert_eq!(name, "tabularis_copy_abcd");
+    }
+
+    #[test]
+    fn caps_at_max_length() {
+        // A very long session_id is truncated to MAX (50) chars.
+        let long = "x".repeat(200);
+        let name = cursor_name(&long);
+        assert!(name.len() <= 50, "cursor name len {} > 50", name.len());
+        assert!(name.starts_with("tabularis_copy_"));
+    }
+
+    #[test]
+    fn all_special_chars_produce_the_bare_prefix() {
+        // An all-special session_id sanitizes to the bare prefix — the host
+        // is expected to send usable session IDs, but the sanitizer degrades
+        // gracefully rather than producing an invalid identifier.
+        let name = cursor_name("@@@");
+        assert_eq!(name, "tabularis_copy_");
+    }
 }
