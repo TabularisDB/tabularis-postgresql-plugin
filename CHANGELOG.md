@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.0.0-rc.15] — 2026-12-01
+## [1.0.0-rc.15] — 2026-12-02
 
 ### Added
 
@@ -23,6 +23,19 @@
   tabularis#1625). Arrays, ranges, and composites of temporals stay lossy in
   this PR (documented limitation; the copy acceptance criteria are scalar
   columns).
+- `read_rows` session-pinned cursor paging (#214, #216): with a `session_id`,
+  the read DECLAREs a `SCROLL` server-side cursor and FETCHes per page — linear,
+  one stable order, no `LIMIT/OFFSET` re-read. A retried `page=1` reuses the
+  cursor (keyed off the pinned connection, not the page number). The cursor
+  lives and dies with the pinned `REPEATABLE READ` transaction; `release_session`
+  (ROLLBACK) drops it.
+- `insert_records` `on_conflict: "skip"` (#214, #216): optional `on_conflict`
+  param (`"fail"` default, `"skip"` → `ON CONFLICT DO NOTHING`). Response reports
+  `{ affected_rows, skipped }`.
+- `get_columns`, `get_view_columns`, `get_materialized_view_columns`, and the
+  batch fetch now return `type` (`pg_type.typname` — the short internal name
+  matching `read_rows`' `Type::name()`) and `oid` (#214, #216), so the host can
+  plan the conversion with one type vocabulary.
 - `execute_read_only_query` and the `read_only_queries` capability (#202):
   protected read-only queries. Each call runs as `BEGIN READ ONLY`, the query,
   `ROLLBACK`, so PostgreSQL itself refuses `INSERT`, `UPDATE`, `DELETE`, DDL and
@@ -89,6 +102,23 @@
 
 ### Fixed
 
+- Wide `NUMERIC`/`DECIMAL` values and `NaN` no longer silently decode to `null`
+  on the `read_rows` lossless path (#214, #216). A new `PgNumeric` `FromSql`
+  decodes the base-10000 wire bytes directly, reproducing PG16's
+  `numeric_out`/`get_str_from_var` — values over 29 significant digits and
+  `NaN`/`Infinity` survive. The write side (`bind_pg_numeric_string`) always
+  binds via `TEXT`+`CAST($N AS numeric)`, not `Decimal::parse` (which silently
+  rounds high-scale values to 28 significant digits).
+- A `read_rows` session-cursor response is now bounded by a 16 MB byte budget
+  (`MAX_RESPONSE_BYTES`) so a table with large `bytea` values can be copied
+  without exhausting memory (#215, #217). The cursor DECLAREs `SCROLL` and
+  FETCHes in a batch; when the byte budget is hit, the over-budget rows are
+  rewound with `MOVE BACKWARD` (via `query_typed`, extended protocol) so the
+  next page re-fetches them — no data loss, no host change. A single row
+  larger than the budget still goes out as its own response (always at least
+  one row). The one-shot path (no `session_id`) is unchanged: at most `limit`
+  rows, no byte budget. `limit` is capped at `MAX_PAGE_SIZE = 100,000` to
+  prevent runaway round-trips on small-row tables.
 - Data-modifying CTE statements (`WITH ... INSERT/UPDATE/DELETE ...`) no
   longer get SQL pagination appended (#212). A `WITH ... INSERT ... RETURNING`
   with a `limit` param got `LIMIT` appended after `RETURNING`, causing a syntax
