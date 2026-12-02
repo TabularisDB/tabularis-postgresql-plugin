@@ -66,7 +66,14 @@ pub async fn read_rows(id: Value, params: &Value) -> Value {
         .get("limit")
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
-        .unwrap_or(DEFAULT_PAGE_SIZE);
+        .unwrap_or(DEFAULT_PAGE_SIZE)
+        // Floor at 1: `FETCH FORWARD 0` is a no-op that returns 0 rows, and
+        // the cursor `has_more = rows.len() >= page_size` rule would be
+        // permanently `0 >= 0 = true` → infinite empty-page loop. The one-shot
+        // path's `has_more = rows.len() > page_size` happens to terminate at
+        // 0, but `LIMIT 0` is still a nonsensical request; reject it here for
+        // both paths (#214 review finding).
+        .max(1);
     let schema = params
         .get("schema")
         .and_then(Value::as_str)
@@ -109,14 +116,19 @@ async fn run_read_rows(
         );
     }
 
-    let final_query =
-        build_paginated_query(query, page_size, u32::try_from(page).unwrap_or(u32::MAX));
-
+    // The session path pages through a server-side cursor (`DECLARE` + `FETCH
+    // FORWARD`) on the pinned connection — linear in table size and one stable
+    // row order, unlike `LIMIT/OFFSET` (#214 item 4). The cursor DECLAREs from
+    // the raw `query` (no pagination clause), so pass it through unwrapped.
+    // The one-shot path keeps `LIMIT/OFFSET` (it makes no consistency/order
+    // promise), so it still gets the paginated statement.
     match session_id {
-        Some(sid) => {
-            run_snapshot(conn_params, &final_query, page, page_size, schema, sid, id).await
+        Some(sid) => run_snapshot(conn_params, query, page, page_size, schema, sid, id).await,
+        None => {
+            let final_query =
+                build_paginated_query(query, page_size, u32::try_from(page).unwrap_or(u32::MAX));
+            run_one_shot(conn_params, &final_query, page, page_size, schema, id).await
         }
-        None => run_one_shot(conn_params, &final_query, page, page_size, schema, id).await,
     }
 }
 
@@ -162,13 +174,28 @@ async fn run_one_shot(
     result
 }
 
-/// Session-pinned snapshot read: the first call opens a `REPEATABLE READ READ
-/// ONLY` transaction on a pinned connection; subsequent pages reuse that
-/// connection and its snapshot. The connection stays pinned until
-/// `release_session` (ROLLBACK) or the idle sweep (30 min).
+/// Session-pinned snapshot read: the first call for a session (no connection
+/// was already pinned) opens a `REPEATABLE READ READ ONLY` transaction on a
+/// pinned connection and `DECLARE`s a `NO SCROLL` server-side cursor from the
+/// host's `query`, then `FETCH FORWARD <page_size>`s. Subsequent pages — and
+/// retried `page=1` calls — reuse the pinned connection and `FETCH FORWARD`
+/// from the same cursor. The cursor lives and dies with the pinned transaction,
+/// so `release_session` (ROLLBACK) drops it with no explicit `CLOSE`.
+///
+/// A cursor is linear in the table size (one scan, no `OFFSET` re-read) and
+/// gives one stable row order — unlike the `LIMIT/OFFSET` paging the one-shot
+/// path uses (#214 item 4).
+///
+/// Note: an empty source table still reports `columns: []` here. `query_typed`
+/// returns only `Vec<Row>`; a zero-row `FETCH` has no rows to read column
+/// metadata from, so the cursor path does NOT fix the empty-page column gap
+/// (despite `DECLARE` exposing a `RowDescription` at the protocol level —
+/// tokio-postgres does not surface it on a zero-row `query_typed`). The host
+/// falls back to `get_columns` (which now carries `type`/`oid` too) for an
+/// empty source, as it does for the one-shot path.
 async fn run_snapshot(
     conn_params: &ConnectionParams,
-    final_query: &str,
+    query: &str,
     page: u64,
     page_size: u32,
     schema: Option<String>,
@@ -177,6 +204,7 @@ async fn run_snapshot(
 ) -> Result<Value, String> {
     let mut slot = session::lock(&session_id).await;
     let pinned = slot.take();
+    let pinned_was_none = pinned.is_none();
 
     let cancel_guard = crate::cancel::CancelGuard::reserve(id.as_u64());
 
@@ -202,32 +230,151 @@ async fn run_snapshot(
         }
     };
 
-    if let Some(schema) = &schema {
-        // `SET LOCAL` inside the transaction, scoped to the snapshot.
-        if let Err(e) = apply_search_path_local(&pg_client, schema).await {
-            // A failed SET LOCAL aborts the transaction if one is open.
+    // The cursor is declared once, on the first call for this session (when no
+    // connection was already pinned). Keying off `pinned.is_none()` — not the
+    // client-supplied `page` number — means a retried/duplicate `page=1` call
+    // that finds an already-pinned connection reuses the existing cursor via
+    // FETCH instead of re-DECLAREing (which would error "cursor already exists"
+    // and tear down the live snapshot) (#214 review finding).
+    let needs_declare = pinned_was_none;
+    // `schema` (SET LOCAL search_path) must run before DECLARE so the query
+    // resolves names under it. Skip on later pages — already in effect.
+    if needs_declare {
+        if let Some(schema) = &schema {
+            if let Err(e) = apply_search_path_local(&pg_client, schema).await {
+                // Drop the cancel guard BEFORE cleanup so a re-sent cancel
+                // can't interrupt the ROLLBACK itself (the guard's registered
+                // action would fire pg_cancel_backend at this connection).
+                drop(cancel_guard);
+                cleanup_on_error(&pg_client, true).await;
+                return Err(e);
+            }
+        }
+        let cursor = cursor_name(&session_id);
+        // Trim a trailing ';' so `DECLARE ... FOR (query;)` doesn't produce a
+        // dangling-`)` syntax error. `build_paginated_query` does this for the
+        // one-shot path; the cursor path must too (#214 review finding).
+        let trimmed_query = query.trim_end_matches(';');
+        // `NO SCROLL`: forward-only, so PostgreSQL can pick a linear plan. The
+        // query is wrapped in parentheses so a trailing clause (e.g. `ORDER BY`)
+        // binds to the subquery, not the cursor declaration. Sent via
+        // `query_typed` (the extended protocol), NOT `batch_execute` (the simple
+        // query protocol), so a multi-statement `query` fails the same way the
+        // one-shot path rejects it ("cannot insert multiple commands into a
+        // prepared statement") — restoring the single-statement invariant the
+        // session path lost when it switched to a cursor DECLARE (#214 review).
+        let declare = format!("DECLARE {cursor} NO SCROLL CURSOR FOR ({trimmed_query})");
+        if let Err(e) = pg_client.query_typed(&declare, &[]).await {
+            drop(cancel_guard);
             cleanup_on_error(&pg_client, true).await;
-            return Err(e);
+            return Err(format!(
+                "read_rows: DECLARE cursor failed: {}",
+                client::format_pg_error(&e)
+            ));
         }
     }
 
-    match fetch_lossless(&pg_client, final_query, page, page_size).await {
+    let cursor = cursor_name(&session_id);
+    match fetch_cursor(&pg_client, &cursor, page, page_size).await {
         Ok(result) => {
-            // Keep the connection pinned for the next page. `DROP` of the
-            // `CancelGuard` detaches the cancel registration.
             drop(cancel_guard);
             slot.pin(pg_client);
             Ok(result)
         }
         Err(e) => {
-            // A transaction is always open on this path: the first page
-            // opened BEGIN, and subsequent pages reuse a pinned connection
-            // whose transaction is still open from page 1.
-            cleanup_on_error(&pg_client, true).await;
+            // Drop the cancel guard BEFORE cleanup so a re-sent cancel can't
+            // interrupt the ROLLBACK (#214 review finding).
             drop(cancel_guard);
+            cleanup_on_error(&pg_client, true).await;
             Err(e)
         }
     }
+}
+
+/// Build a deterministic, identifier-safe cursor name for a copy session, so
+/// page 2 reuses the cursor page 1 declared. The session_id is host-generated
+/// (not user-controlled), but it is sanitized to `[A-Za-z0-9_]` and length-
+/// capped anyway, prefixed with a fixed namespace so it cannot collide with a
+/// user-declared cursor. Identifiers in PostgreSQL are at most 63 bytes after
+/// truncation; keep well under that.
+fn cursor_name(session_id: &str) -> String {
+    const MAX: usize = 50;
+    let mut name = String::from("tabularis_copy_");
+    for c in session_id.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            name.push(c);
+        }
+        if name.len() >= MAX {
+            break;
+        }
+    }
+    name
+}
+
+/// `FETCH FORWARD <page_size> FROM <cursor>` and extract lossless rows + column
+/// metadata. A forward-only (`NO SCROLL`) cursor cannot rewind, so `has_more`
+/// is `rows.len() == page_size` (a full page may have more behind it; a short
+/// page means the cursor is exhausted) — NOT the `+1` row probe the
+/// `LIMIT/OFFSET` path uses, which would consume and lose the extra row here.
+/// An empty source (or an exhausted cursor's final zero-row `FETCH`) reports
+/// `columns: []`: `query_typed` returns `Vec<Row>`, and with no rows there is
+/// no `rows[0].columns()` to read metadata from. The host falls back to
+/// `get_columns` for column metadata on an empty source.
+async fn fetch_cursor(
+    pg_client: &PgClient,
+    cursor: &str,
+    page: u64,
+    page_size: u32,
+) -> Result<Value, String> {
+    let fetch = format!("FETCH FORWARD {page_size} FROM {cursor}");
+    let rows = pg_client
+        .query_typed(&fetch, &[])
+        .await
+        .map_err(|e| format!("read_rows: FETCH failed: {}", client::format_pg_error(&e)))?;
+
+    // Column metadata from the first row when rows exist; an empty FETCH has no
+    // rows to read columns from (tokio-postgres does not surface the DECLARE's
+    // RowDescription on a zero-row `query_typed`), so `columns` is `[]` and the
+    // host falls back to `get_columns`.
+    let columns: Vec<Value> = if rows.is_empty() {
+        Vec::new()
+    } else {
+        rows[0]
+            .columns()
+            .iter()
+            .map(|c| {
+                json!({
+                    "name": c.name(),
+                    "type": c.type_().name(),
+                    "oid": c.type_().oid(),
+                })
+            })
+            .collect()
+    };
+
+    // has_more: a forward-only cursor can't probe ahead without consuming the
+    // row, so a full page means "there may be more" and a short page means
+    // "exhausted". This costs one extra empty FETCH when the row count is an
+    // exact multiple of page_size (negligible next to the OFFSET savings).
+    let has_more = rows.len() >= page_size as usize;
+    let result_rows: Vec<Value> = rows
+        .iter()
+        .take(page_size as usize)
+        .map(|row| {
+            let values: Vec<Value> = (0..row.columns().len())
+                .map(|i| extract_value_lossless(row, i))
+                .collect();
+            Value::Array(values)
+        })
+        .collect();
+
+    Ok(json!({
+        "columns": columns,
+        "rows": result_rows,
+        "has_more": has_more,
+        "page": page,
+        "page_size": page_size,
+    }))
 }
 
 /// On any error when a transaction is open: ROLLBACK so the connection
@@ -319,16 +466,21 @@ const MAX_PLACEHOLDERS_PER_STMT: usize = 32_000;
 /// `insert_records` — batch typed insert for the table-copy write side.
 ///
 /// Request params: `table` (str), `schema` (str, default "public"), `rows`
-/// (array of objects `{column: value, ...}`), plus connection params via
-/// `inner_params`. The column list is derived from the first row's keys;
-/// every row must have the same keys (the host builds them from a `read_rows`
-/// result set). A row missing a key present in `rows[0]` is an error, not a
-/// silent NULL — a copy must not invent values the source didn't send.
+/// (array of objects `{column: value, ...}`), `on_conflict` (str, optional,
+/// `"fail"` default or `"skip"` for `ON CONFLICT DO NOTHING`), plus connection
+/// params via `inner_params`. The column list is derived from the first row's
+/// keys; every row must have the same keys (the host builds them from a
+/// `read_rows` result set). A row missing a key present in `rows[0]` is an
+/// error, not a silent NULL — a copy must not invent values the source didn't
+/// send.
 ///
-/// Response: `u64` (affected rows), matching `insert_record`. The whole batch
-/// runs in one transaction on a one-shot connection: `BEGIN` → one or more
-/// chunked `INSERT`s → `COMMIT`, `ROLLBACK` on any error, so a batch that fails
-/// writes none of its rows.
+/// Response: `{ affected_rows, skipped }` — `affected_rows` is the count of
+/// rows actually inserted (with `on_conflict: "skip"`, `ON CONFLICT DO
+/// NOTHING` counts only the inserted ones); `skipped` is rows the target
+/// already had (only nonzero with `"skip"`). The whole batch runs in one
+/// transaction on a one-shot connection: `BEGIN` → one or more chunked
+/// `INSERT`s → `COMMIT`, `ROLLBACK` on any error, so a batch that fails writes
+/// none of its rows.
 pub async fn insert_records(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
     let table = params.get("table").and_then(Value::as_str).unwrap_or("");
@@ -344,11 +496,72 @@ pub async fn insert_records(id: Value, params: &Value) -> Value {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // `on_conflict`: a present-but-non-string value (null, number, bool) must
+    // be rejected, not silently defaulted — `as_str()` returns `None` for those
+    // just as for an absent key, so distinguish the two (#214 review finding).
+    let on_conflict = match params.get("on_conflict") {
+        None | Some(Value::Null) => OnConflict::Fail,
+        Some(Value::String(s)) => match s.as_str() {
+            "fail" => OnConflict::Fail,
+            "skip" => OnConflict::Skip,
+            other => {
+                return crate::rpc::error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "insert_records: 'on_conflict' must be \"fail\" or \"skip\", got {other:?}"
+                    ),
+                );
+            }
+        },
+        Some(other) => {
+            return crate::rpc::error_response(
+                id,
+                -32602,
+                &format!(
+                    "insert_records: 'on_conflict' must be a string \"fail\" or \"skip\", got {}",
+                    type_of_value(other)
+                ),
+            );
+        }
+    };
 
-    match exec_insert_batch(&conn_params, table, &rows, schema).await {
-        Ok(affected) => crate::rpc::ok_response(id, Value::from(affected)),
+    match exec_insert_batch(&conn_params, table, &rows, schema, on_conflict).await {
+        Ok(outcome) => crate::rpc::ok_response(id, json!(outcome)),
         Err(e) => crate::rpc::error_response(id, -32603, &e),
     }
+}
+
+/// One-word JSON type name for a `Value`, used in `on_conflict` validation
+/// error messages (#214 review finding).
+fn type_of_value(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Conflict policy for `insert_records`. `"fail"` (default) lets a conflicting
+/// row raise SQLSTATE 23505 and abort the batch; `"skip"` appends
+/// `ON CONFLICT DO NOTHING` so conflicting rows are skipped, and the response
+/// reports how many were skipped (#214 item 3). Mirrors the removed built-in
+/// driver's `fail`/`skip` table-copy conflict modes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnConflict {
+    Fail,
+    Skip,
+}
+
+/// Outcome of an `insert_records` batch — the host's `rows_written` and
+/// `rows_skipped` are derived from these two fields (#214 item 3).
+#[derive(serde::Serialize)]
+struct InsertOutcome {
+    affected_rows: u64,
+    skipped: u64,
 }
 
 async fn exec_insert_batch(
@@ -356,9 +569,13 @@ async fn exec_insert_batch(
     table: &str,
     rows: &[Value],
     schema: &str,
-) -> Result<u64, String> {
+    on_conflict: OnConflict,
+) -> Result<InsertOutcome, String> {
     if rows.is_empty() {
-        return Ok(0);
+        return Ok(InsertOutcome {
+            affected_rows: 0,
+            skipped: 0,
+        });
     }
 
     // Derive the column list from the first row's keys. The rows must be
@@ -415,17 +632,22 @@ async fn exec_insert_batch(
         )
     })?;
 
-    let outcome = build_and_execute_chunks(&pg_client, &qualified, &col_list, rows, &types).await;
+    let outcome =
+        build_and_execute_chunks(&pg_client, &qualified, &col_list, rows, &types, on_conflict)
+            .await;
 
     match outcome {
-        Ok(affected) => {
+        Ok((affected, skipped)) => {
             pg_client.batch_execute("COMMIT").await.map_err(|e| {
                 format!(
                     "insert_records: COMMIT failed: {}",
                     client::format_pg_error(&e)
                 )
             })?;
-            Ok(affected)
+            Ok(InsertOutcome {
+                affected_rows: affected,
+                skipped,
+            })
         }
         Err(e) => {
             // ROLLBACK is the one command the server still accepts in an
@@ -448,20 +670,28 @@ struct ResolvedTypes {
 
 /// Build and execute chunked multi-row `INSERT`s. Each chunk's `columns *
 /// rows` placeholders stay under [`MAX_PLACEHOLDERS_PER_STMT`]. All chunks run
-/// inside the caller's transaction.
+/// inside the caller's transaction. With [`OnConflict::Skip`], each `INSERT`
+/// appends `ON CONFLICT DO NOTHING`; `execute_typed` then counts only the rows
+/// actually inserted, so the returned `skipped` is `chunk rows - inserted`.
 async fn build_and_execute_chunks(
     pg_client: &PgClient,
     qualified: &str,
     col_list: &str,
     rows: &[Value],
     types: &ResolvedTypes,
-) -> Result<u64, String> {
+    on_conflict: OnConflict,
+) -> Result<(u64, u64), String> {
     let n_cols = types.columns.len();
     if n_cols == 0 {
         return Err("insert_records: column list is empty".into());
     }
     let rows_per_chunk = (MAX_PLACEHOLDERS_PER_STMT / n_cols).max(1);
     let mut affected: u64 = 0;
+    let mut skipped: u64 = 0;
+    let on_conflict_clause = match on_conflict {
+        OnConflict::Fail => "",
+        OnConflict::Skip => " ON CONFLICT DO NOTHING",
+    };
 
     for chunk in rows.chunks(rows_per_chunk) {
         // Reset the placeholder index per chunk: each chunk is a standalone
@@ -519,20 +749,58 @@ async fn build_and_execute_chunks(
         }
 
         let query = format!(
-            "INSERT INTO {} ({}) VALUES {}",
+            "INSERT INTO {} ({}) VALUES {}{}",
             qualified,
             col_list,
-            tuples.join(", ")
+            tuples.join(", "),
+            on_conflict_clause,
         );
         let typed_params: Vec<(&(dyn ToSql + Sync), Type)> = owned_params
             .iter()
             .map(|(p, t)| (p.as_ref() as &(dyn ToSql + Sync), t.clone()))
             .collect();
-        affected += pg_client
+        let chunk_inserted = pg_client
             .execute_typed(&query, &typed_params)
             .await
             .map_err(|e| format!("insert_records: {}", client::format_pg_error(&e)))?;
+        affected += chunk_inserted;
+        // With `ON CONFLICT DO NOTHING`, `execute_typed` counts only the rows
+        // actually inserted; the rest of the chunk conflicted and were skipped.
+        if on_conflict == OnConflict::Skip {
+            skipped += chunk.len() as u64 - chunk_inserted;
+        }
     }
 
-    Ok(affected)
+    Ok((affected, skipped))
+}
+
+#[cfg(test)]
+mod cursor_name_tests {
+    use super::cursor_name;
+
+    #[test]
+    fn strips_non_alphanumeric_characters() {
+        // A session_id with SQL-meaningful chars (`;`, space, `"`) must be
+        // sanitized to `[A-Za-z0-9_]` so the cursor name is a safe identifier.
+        let name = cursor_name("a;b c\"d");
+        assert_eq!(name, "tabularis_copy_abcd");
+    }
+
+    #[test]
+    fn caps_at_max_length() {
+        // A very long session_id is truncated to MAX (50) chars.
+        let long = "x".repeat(200);
+        let name = cursor_name(&long);
+        assert!(name.len() <= 50, "cursor name len {} > 50", name.len());
+        assert!(name.starts_with("tabularis_copy_"));
+    }
+
+    #[test]
+    fn all_special_chars_produce_the_bare_prefix() {
+        // An all-special session_id sanitizes to the bare prefix — the host
+        // is expected to send usable session IDs, but the sanitizer degrades
+        // gracefully rather than producing an invalid identifier.
+        let name = cursor_name("@@@");
+        assert_eq!(name, "tabularis_copy_");
+    }
 }

@@ -11,7 +11,6 @@
 //! in the SQL text and pin the placeholder's `Type` to `TEXT` so tokio-postgres
 //! doesn't fight the CAST.
 
-use rust_decimal::Decimal;
 use serde_json::Value;
 use std::collections::HashMap;
 use tokio_postgres::types::{Kind, ToSql, Type};
@@ -467,6 +466,60 @@ fn json_array_to_pg_literal(arr: &[Value]) -> Result<String, String> {
     Ok(format!("ARRAY[{}]", parts.join(", ")))
 }
 
+/// Quick shape check for a numeric literal: an optional sign, then digits with
+/// at most one `.`, and an optional exponent (`e`/`E` + optional sign + digits).
+/// Used by [`bind_pg_numeric_string`]'s `NUMERIC`/`DECIMAL` fallback to tell a
+/// wide valid numeric (which `rust_decimal::Decimal` rejected only for being
+/// too wide) from a non-numeric string (which must be rejected client-side).
+/// Conservative — rejects edge forms PostgreSQL also rejects, never accepts
+/// garbage: it must have at least one digit, and `.`/`e` cannot be the only
+/// content. Specials (`NaN`/`Infinity`/`-Infinity`) are handled separately by
+/// the caller before this is reached.
+fn looks_like_numeric_literal(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    // Optional leading sign.
+    if bytes[i] == b'+' || bytes[i] == b'-' {
+        i += 1;
+    }
+    let mut saw_digit = false;
+    // Integer digits (at least one, unless a fraction follows).
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        saw_digit = true;
+        i += 1;
+    }
+    // Optional fraction.
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_digit = true;
+            i += 1;
+        }
+    }
+    if !saw_digit {
+        return false;
+    }
+    // Optional exponent.
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false; // exponent with no digits
+        }
+    }
+    i == bytes.len()
+}
+
 /// Coerce a string value into a numeric PostgreSQL column (`smallint`
 /// through `bigint`, `numeric`/`decimal`, `real`/`double precision`).
 /// Returns `None` if the column is not numeric, so callers can fall through
@@ -495,20 +548,37 @@ fn bind_pg_numeric_string(
                 },
             ))
         }
-        "NUMERIC" | "DECIMAL" => Some(s.parse::<Decimal>().map_or_else(
-            |_| {
-                Err(format!(
+        // NUMERIC/DECIMAL: always bind the exact string as TEXT and let the
+        // server cast it with `CAST($N AS numeric)`. `rust_decimal::Decimal`
+        // (the old path, `s.parse::<Decimal>()`) holds a 96-bit mantissa
+        // (~28-29 significant digits) and cannot represent `NaN`/`Infinity` —
+        // AND, critically, it silently *rounds* (not errors) on values with
+        // more than ~28 significant *fractional* digits, returning `Ok` with a
+        // truncated value that would then bind as `Type::NUMERIC` and corrupt
+        // the round-trip (a `numeric(40,36)` value would lose precision with
+        // no error). Always-TEXT+CAST avoids that: PostgreSQL's own `numeric`
+        // parser preserves the full precision, and `NaN`/`Infinity` are
+        // accepted exactly as `read_rows`' `PgNumeric` emits them (#214 item 1
+        // + review finding). Mirrors the UUID-shape fallback's TEXT+CAST
+        // pattern below. A non-numeric string is still rejected client-side by
+        // `looks_like_numeric_literal` so the PK path keeps its early rejection.
+        "NUMERIC" | "DECIMAL" => {
+            if s.eq_ignore_ascii_case("NaN")
+                || s.eq_ignore_ascii_case("Infinity")
+                || s.eq_ignore_ascii_case("-Infinity")
+                || looks_like_numeric_literal(s)
+            {
+                Some(Ok(BoundValue {
+                    sql: format!("CAST(${} AS numeric)", placeholder_idx),
+                    param: Some((Box::new(s.to_string()), Type::TEXT)),
+                }))
+            } else {
+                Some(Err(format!(
                     "Cannot bind '{}' as numeric for target type {}",
                     s, base_type
-                ))
-            },
-            |d| {
-                Ok(BoundValue {
-                    sql: format!("CAST(${} AS numeric)", placeholder_idx),
-                    param: Some((Box::new(d), Type::NUMERIC)),
-                })
-            },
-        )),
+                )))
+            }
+        }
         "REAL" | "DOUBLE PRECISION" | "FLOAT4" | "FLOAT8" => Some(s.parse::<f64>().map_or_else(
             |_| {
                 Err(format!(
