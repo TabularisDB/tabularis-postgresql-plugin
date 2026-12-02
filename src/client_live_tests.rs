@@ -373,13 +373,15 @@ async fn read_rows_returns_lossless_values_for_table_copy() {
         format!(
             "CREATE TABLE {table} (\
                 id int8 primary key, ts6 timestamp(6), tstz timestamptz, \
-                blob bytea, n numeric(38,10), f float8, b bool, t text, u uuid\
+                blob bytea, n numeric(38,10), wide numeric(48,10), nan numeric, \
+                f float8, b bool, t text, u uuid\
             )"
         ),
         format!(
-            "INSERT INTO {table} (id, ts6, tstz, blob, n, f, b, t, u) VALUES \
+            "INSERT INTO {table} (id, ts6, tstz, blob, n, wide, nan, f, b, t, u) VALUES \
              (1, '2026-11-29 13:45:30.345678', '2026-11-29 13:45:30.345678+00', \
-             {big_blob}, 12345678901234567890.1234567890, 2.5, true, \
+             {big_blob}, 12345678901234567890.1234567890, \
+             12345678901234567890123456789012345678.1234567890, 'NaN', 2.5, true, \
              'hello', '550e8400-e29b-41d4-a716-446655440000')"
         ),
     ] {
@@ -392,7 +394,7 @@ async fn read_rows_returns_lossless_values_for_table_copy() {
         "driver": "postgresql",
         "host": params.host, "port": params.port,
         "database": params.database, "username": params.username, "password": params.password,
-        "query": format!("SELECT id, ts6, tstz, blob, n, f, b, t, u FROM {table}"),
+        "query": format!("SELECT id, ts6, tstz, blob, n, wide, nan, f, b, t, u FROM {table}"),
         "limit": 100, "page": 1,
     });
     let resp = tokio::time::timeout(
@@ -420,6 +422,8 @@ async fn read_rows_returns_lossless_values_for_table_copy() {
     assert_eq!(col_types["tstz"], "timestamptz");
     assert_eq!(col_types["blob"], "bytea");
     assert_eq!(col_types["n"], "numeric");
+    assert_eq!(col_types["wide"], "numeric");
+    assert_eq!(col_types["nan"], "numeric");
 
     let rows = result
         .get("rows")
@@ -455,22 +459,33 @@ async fn read_rows_returns_lossless_values_for_table_copy() {
         payload_len > 14_000,
         "bytea payload should be full (>10KB), got {payload_len} chars"
     );
-    // numeric(38,10) — exact decimal string.
+    // numeric(38,10) — exact decimal string, full scale (PgNumeric keeps the
+    // trailing scale-10 zero that the old rust_decimal path trimmed).
     assert_eq!(
         row[4],
-        // rust_decimal::Decimal::to_string() trims the trailing scale-10 zero.
-        json!("12345678901234567890.123456789"),
-        "numeric: {row:?}"
+        json!("12345678901234567890.1234567890"),
+        "numeric(38,10): {row:?}"
     );
+    // numeric(48,10) with 38 integer digits — beyond rust_decimal's 96-bit
+    // mantissa; the old lossless path returned Null here. PgNumeric keeps the
+    // full-precision string (#214 item 1).
+    assert_eq!(
+        row[5],
+        json!("12345678901234567890123456789012345678.1234567890"),
+        "numeric(48,10) wide: {row:?}"
+    );
+    // numeric NaN — rust_decimal cannot represent it (the old path returned
+    // Null); PgNumeric returns the "NaN" string (#214 item 1).
+    assert_eq!(row[6], json!("NaN"), "numeric NaN: {row:?}");
     // float8 — native number.
-    assert_eq!(row[5], json!(2.5), "float8: {row:?}");
+    assert_eq!(row[7], json!(2.5), "float8: {row:?}");
     // bool.
-    assert_eq!(row[6], json!(true), "bool: {row:?}");
+    assert_eq!(row[8], json!(true), "bool: {row:?}");
     // text.
-    assert_eq!(row[7], json!("hello"), "text: {row:?}");
+    assert_eq!(row[9], json!("hello"), "text: {row:?}");
     // uuid.
     assert_eq!(
-        row[8],
+        row[10],
         json!("550e8400-e29b-41d4-a716-446655440000"),
         "uuid: {row:?}"
     );
@@ -480,10 +495,13 @@ async fn read_rows_returns_lossless_values_for_table_copy() {
     POOLS.lock().unwrap().remove(&key);
 }
 
-/// A `read_rows` with a `session_id` holds a `REPEATABLE READ` snapshot across
-/// pages: a row inserted between page 1 and page 2 is NOT visible to page 2.
-/// This is the snapshot guarantee the table-copy feature needs so rows are not
-/// skipped or repeated when the source table changes mid-copy.
+/// A `read_rows` with a `session_id` pages through a server-side cursor inside
+/// a `REPEATABLE READ` snapshot (#214 item 4): page 1 DECLAREs the cursor and
+/// FETCHes the first page; page 2 FETCHes the next page from the same cursor
+/// (linear, one stable order — no `LIMIT/OFFSET` re-read). A row inserted
+/// between page 1 and page 2 is NOT visible to page 2 (the snapshot was taken
+/// at page 1's BEGIN), so rows are not skipped or repeated when the source
+/// changes mid-copy.
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
 async fn read_rows_session_holds_a_repeatable_read_snapshot_across_pages() {
@@ -499,10 +517,13 @@ async fn read_rows_session_holds_a_repeatable_read_snapshot_across_pages() {
     let table = format!("plugin_test_207_snap_{}", uuid::Uuid::new_v4().simple());
     let session = format!("copy_{}", uuid::Uuid::new_v4().simple());
 
+    // Seed 3 rows; page 1 (limit 2) reads rows 1-2, then a 4th row is inserted
+    // outside the snapshot before page 2 reads row 3 — proving page 2 advances
+    // the cursor (not re-reads from page 1) AND the snapshot hides row 4.
     for stmt in [
         format!("DROP TABLE IF EXISTS {table}"),
         format!("CREATE TABLE {table} (id int primary key, val int)"),
-        format!("INSERT INTO {table} (id, val) VALUES (1, 10), (2, 20)"),
+        format!("INSERT INTO {table} (id, val) VALUES (1, 10), (2, 20), (3, 30)"),
     ] {
         client::execute_typed(&params, &stmt, &[])
             .await
@@ -516,12 +537,12 @@ async fn read_rows_session_holds_a_repeatable_read_snapshot_across_pages() {
         "session_id": session,
     });
 
-    // Page 1: read the 2 existing rows (limit 100 so both fit on page 1, and
-    // has_more is false). The snapshot is taken at this BEGIN.
+    // Page 1: DECLARE the cursor (page 1) and FETCH the first 2 rows. The
+    // snapshot is taken at this BEGIN.
     let req1 = {
         let mut r = base_req.clone();
         r["query"] = json!(format!("SELECT id, val FROM {table} ORDER BY id"));
-        r["limit"] = json!(100);
+        r["limit"] = json!(2);
         r["page"] = json!(1);
         r
     };
@@ -534,24 +555,36 @@ async fn read_rows_session_holds_a_repeatable_read_snapshot_across_pages() {
     assert!(resp1.get("error").is_none(), "page 1: {resp1}");
     let rows1 = resp1["result"]["rows"].as_array().unwrap();
     assert_eq!(rows1.len(), 2, "page 1 sees 2 rows: {rows1:?}");
+    assert_eq!(rows1[0][0], json!(1), "page 1 first row is id 1: {rows1:?}");
+    assert_eq!(
+        rows1[1][0],
+        json!(2),
+        "page 1 second row is id 2: {rows1:?}"
+    );
+    assert_eq!(
+        resp1["result"]["has_more"],
+        json!(true),
+        "page 1 is full (2/2) so has_more is true: {resp1}"
+    );
 
-    // Insert a 3rd row OUTSIDE the snapshot.
+    // Insert a 4th row OUTSIDE the snapshot.
     client::execute_typed(
         &params,
-        &format!("INSERT INTO {table} (id, val) VALUES (3, 30)"),
+        &format!("INSERT INTO {table} (id, val) VALUES (4, 40)"),
         &[],
     )
     .await
     .unwrap();
 
-    // Page 2: same session_id → reuses the pinned connection + its snapshot.
-    // The new row 3 is NOT visible (REPEATABLE READ). A non-snapshot read would
-    // see 3 rows.
+    // Page 2: same session_id → FETCHes the next page from the same cursor
+    // (page 2 advances past rows 1-2). Row 3 IS visible (it was in the table
+    // before page 1's BEGIN); row 4 is NOT (inserted after the snapshot). A
+    // non-snapshot read would see row 4.
     let req2 = {
         let mut r = base_req.clone();
         r["query"] = json!(format!("SELECT id, val FROM {table} ORDER BY id"));
-        r["limit"] = json!(100);
-        r["page"] = json!(1);
+        r["limit"] = json!(2);
+        r["page"] = json!(2);
         r
     };
     let resp2 = tokio::time::timeout(
@@ -564,11 +597,17 @@ async fn read_rows_session_holds_a_repeatable_read_snapshot_across_pages() {
     let rows2 = resp2["result"]["rows"].as_array().unwrap();
     assert_eq!(
         rows2.len(),
-        2,
-        "snapshot: page 2 still sees 2 rows (row 3 not visible): {rows2:?}"
+        1,
+        "snapshot: page 2 sees 1 row (row 3; row 4 not visible): {rows2:?}"
+    );
+    assert_eq!(rows2[0][0], json!(3), "page 2's row is id 3: {rows2:?}");
+    assert_eq!(
+        resp2["result"]["has_more"],
+        json!(false),
+        "page 2 is short (1 < 2) so the cursor is exhausted: {resp2}"
     );
 
-    // Release the session (ROLLBACK ends the snapshot).
+    // Release the session (ROLLBACK ends the snapshot and drops the cursor).
     let release_req = json!({
         "driver": "postgresql",
         "host": params.host, "port": params.port,
@@ -620,23 +659,26 @@ async fn read_rows_then_insert_records_copies_a_table_losslessly() {
         format!(
             "CREATE TABLE {src} (\
                 id int8 primary key, ts6 timestamp(6), tstz timestamptz, \
-                blob bytea, n numeric(38,10), f float8, b bool, t text, u uuid\
+                blob bytea, n numeric(38,10), wide numeric(48,10), nan numeric, \
+                f float8, b bool, t text, u uuid\
             )"
         ),
         // The destination has the same shape (a real copy preserves the schema).
         format!(
             "CREATE TABLE {dst} (\
                 id int8 primary key, ts6 timestamp(6), tstz timestamptz, \
-                blob bytea, n numeric(38,10), f float8, b bool, t text, u uuid\
+                blob bytea, n numeric(38,10), wide numeric(48,10), nan numeric, \
+                f float8, b bool, t text, u uuid\
             )"
         ),
         format!(
-            "INSERT INTO {src} (id, ts6, tstz, blob, n, f, b, t, u) VALUES \
+            "INSERT INTO {src} (id, ts6, tstz, blob, n, wide, nan, f, b, t, u) VALUES \
              (1, '2026-11-29 13:45:30.345678', '2026-11-29 13:45:30.345678+00', \
-             {big_blob}, 12345678901234567890.1234567890, 2.5, true, \
+             {big_blob}, 12345678901234567890.1234567890, \
+             12345678901234567890123456789012345678.1234567890, 'NaN', 2.5, true, \
              'hello', '550e8400-e29b-41d4-a716-446655440000'), \
              (2, '2000-01-01 00:00:00', '2000-01-01 00:00:00+00', \
-             decode(repeat('CD', 100), 'hex'), 0, 0, false, '', \
+             decode(repeat('CD', 100), 'hex'), 0, 0, NULL, 0, false, '', \
              '00000000-0000-0000-0000-000000000000')"
         ),
     ] {
@@ -649,7 +691,7 @@ async fn read_rows_then_insert_records_copies_a_table_losslessly() {
     let read_req = {
         let mut r = conn.clone();
         r["query"] = json!(format!(
-            "SELECT id, ts6, tstz, blob, n, f, b, t, u FROM {src} ORDER BY id"
+            "SELECT id, ts6, tstz, blob, n, wide, nan, f, b, t, u FROM {src} ORDER BY id"
         ));
         r["limit"] = json!(100);
         r["page"] = json!(1);
@@ -704,8 +746,8 @@ async fn read_rows_then_insert_records_copies_a_table_losslessly() {
     );
     assert_eq!(
         insert_resp["result"],
-        json!(2),
-        "inserted 2 rows: {insert_resp}"
+        json!({ "affected_rows": 2, "skipped": 0 }),
+        "inserted 2 rows, skipped 0: {insert_resp}"
     );
 
     // Step 3: read the destination back and assert every value matches the
@@ -713,7 +755,7 @@ async fn read_rows_then_insert_records_copies_a_table_losslessly() {
     let verify_req = {
         let mut r = conn.clone();
         r["query"] = json!(format!(
-            "SELECT id, ts6, tstz, blob, n, f, b, t, u FROM {dst} ORDER BY id"
+            "SELECT id, ts6, tstz, blob, n, wide, nan, f, b, t, u FROM {dst} ORDER BY id"
         ));
         r["limit"] = json!(100);
         r["page"] = json!(1);
@@ -738,6 +780,446 @@ async fn read_rows_then_insert_records_copies_a_table_losslessly() {
 
     let _ = client::execute_typed(&params, &format!("DROP TABLE IF EXISTS {src}"), &[]).await;
     let _ = client::execute_typed(&params, &format!("DROP TABLE IF EXISTS {dst}"), &[]).await;
+    let key = connection_key(&params);
+    POOLS.lock().unwrap().remove(&key);
+}
+
+/// A session-pinned `read_rows` pages a large table through the server-side
+/// cursor linearly (#214 item 4): every row appears exactly once across pages,
+/// in stable order, with no `LIMIT/OFFSET` re-read. 2500 rows paged 1000 at a
+/// time → 3 pages (1000, 1000, 500) + a confirming empty 4th page.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn read_rows_session_cursor_pages_a_large_table_linearly() {
+    use crate::client;
+    use crate::handlers::copy::read_rows;
+    use crate::handlers::query::release_session;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password())
+        .expect("PG_PLUGIN_TEST_HOST not set — set PG_PLUGIN_TEST_HOST=127.0.0.1 (and optionally PG_PLUGIN_TEST_PORT/USER/DB) to run live tests");
+
+    let table = format!("plugin_test_214_cursor_{}", uuid::Uuid::new_v4().simple());
+    let session = format!("copy_{}", uuid::Uuid::new_v4().simple());
+
+    for stmt in [
+        format!("DROP TABLE IF EXISTS {table}"),
+        format!("CREATE TABLE {table} (id int primary key, val int)"),
+        // 2500 rows (NOT a multiple of the 1000-row page size, so the last page
+        // is short — exercising the has_more=false cursor-exhaustion rule).
+    ] {
+        client::execute_typed(&params, &stmt, &[])
+            .await
+            .unwrap_or_else(|e| panic!("setup failed ({stmt}): {e}"));
+    }
+    // Bulk-insert 2500 rows in one statement.
+    let values: Vec<String> = (1..=2500).map(|i| format!("({i}, {i})")).collect();
+    client::execute_typed(
+        &params,
+        &format!("INSERT INTO {table} (id, val) VALUES {}", values.join(", ")),
+        &[],
+    )
+    .await
+    .unwrap_or_else(|e| panic!("bulk insert failed: {e}"));
+
+    let base_req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        "session_id": session,
+        "query": format!("SELECT id, val FROM {table} ORDER BY id"),
+        "limit": 1000,
+    });
+
+    // Page through 4 pages: 1000 + 1000 + 500 + 0. Collect every id and assert
+    // the full 1..=2500 range appears exactly once (no skips, no repeats).
+    let mut seen: Vec<i64> = Vec::new();
+    let mut page = 1u64;
+    loop {
+        let mut req = base_req.clone();
+        req["page"] = json!(page);
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            read_rows(json!(page), &req),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("read_rows page {page} hung"));
+        assert!(resp.get("error").is_none(), "page {page}: {resp}");
+        let rows = resp["result"]["rows"].as_array().unwrap();
+        let has_more = resp["result"]["has_more"].as_bool().unwrap();
+        for row in rows {
+            let arr = row.as_array().unwrap();
+            seen.push(arr[0].as_i64().unwrap());
+        }
+        if !has_more {
+            // The last non-empty page says has_more=true (full 1000 or the 500
+            // short page says false). A short page ends the loop.
+            break;
+        }
+        page += 1;
+        // Guard against a runaway loop if has_more is stuck true.
+        if page > 10 {
+            panic!("cursor paging did not terminate; seen {} rows", seen.len());
+        }
+    }
+
+    // Every row exactly once, in order — the cursor's stable forward order.
+    assert_eq!(seen.len(), 2500, "saw 2500 rows total: {seen:?}");
+    assert_eq!(seen[0], 1, "first row is 1");
+    assert_eq!(seen[2499], 2500, "last row is 2500");
+    for (i, &id) in seen.iter().enumerate() {
+        assert_eq!(
+            id,
+            (i + 1) as i64,
+            "row {} is id {} (expected {}): out of order",
+            i,
+            id,
+            i + 1
+        );
+    }
+
+    // Release the session (ROLLBACK drops the cursor).
+    let release_req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        "session_id": session,
+    });
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        release_session(json!(99), &release_req),
+    )
+    .await;
+
+    let _ = client::execute_typed(&params, &format!("DROP TABLE IF EXISTS {table}"), &[]).await;
+    let key = connection_key(&params);
+    POOLS.lock().unwrap().remove(&key);
+}
+
+/// A session-pinned `read_rows` bounds the response by bytes, not just rows
+/// (#215): a table with large `bytea` values is paged so no single response
+/// exceeds the byte budget. The `MOVE BACKWARD` rewind is load-bearing — a
+/// missing rewind would drop rows. Asserts every row appears exactly once
+/// across pages (no skips, no repeats), and that a single row larger than the
+/// budget still goes out as one row (always-at-least-one).
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn read_rows_session_cursor_bounds_response_by_bytes_for_large_bytea() {
+    use crate::client;
+    use crate::handlers::copy::read_rows;
+    use crate::handlers::query::release_session;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password())
+        .expect("PG_PLUGIN_TEST_HOST not set — set PG_PLUGIN_TEST_HOST=127.0.0.1 (and optionally PG_PLUGIN_TEST_PORT/USER/DB) to run live tests");
+
+    let table = format!("plugin_test_215_blob_{}", uuid::Uuid::new_v4().simple());
+    let session = format!("copy_{}", uuid::Uuid::new_v4().simple());
+
+    // 10 rows of ~5 MB bytea each. The 16 MB budget fits ~3 rows per page.
+    // (5 MB → ~6.7 MB base64; 3 rows ≈ 20 MB JSON > 16 MB budget → page 1
+    // returns 2 rows, not 3. The exact split depends on JSON overhead; the
+    // test asserts the *total* is 10 with no skips/repeats, not the per-page
+    // count.)
+    let blob_5mb = "decode(repeat('AB', 5000000), 'hex')".to_string();
+    for stmt in [
+        format!("DROP TABLE IF EXISTS {table}"),
+        format!("CREATE TABLE {table} (id int primary key, data bytea)"),
+        format!(
+            "INSERT INTO {table} (id, data) VALUES \
+             (1, {blob_5mb}), (2, {blob_5mb}), (3, {blob_5mb}), (4, {blob_5mb}), (5, {blob_5mb}), \
+             (6, {blob_5mb}), (7, {blob_5mb}), (8, {blob_5mb}), (9, {blob_5mb}), (10, {blob_5mb})"
+        ),
+    ] {
+        client::execute_typed(&params, &stmt, &[])
+            .await
+            .unwrap_or_else(|e| panic!("setup failed ({stmt}): {e}"));
+    }
+
+    let base_req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        "session_id": session,
+        "query": format!("SELECT id, data FROM {table} ORDER BY id"),
+        // Large limit so the byte budget (not the row count) drives paging.
+        "limit": 1000,
+    });
+
+    // Page through, collecting every id. The byte budget caps each page at
+    // ~2-3 rows; MOVE BACKWARD rewinds the unreturned rows so the next page
+    // picks them up. Assert all 10 ids appear exactly once, in order.
+    let mut seen: Vec<i64> = Vec::new();
+    let mut page = 1u64;
+    let mut saw_short_page = false;
+    loop {
+        let mut req = base_req.clone();
+        req["page"] = json!(page);
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            read_rows(json!(page), &req),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("read_rows page {page} hung"));
+        assert!(resp.get("error").is_none(), "page {page}: {resp}");
+        let rows = resp["result"]["rows"].as_array().unwrap();
+        let has_more = resp["result"]["has_more"].as_bool().unwrap();
+
+        // Every page must have at least one row (always-at-least-one rule).
+        assert!(
+            !rows.is_empty() || !has_more,
+            "page {page}: empty page with has_more=true would loop forever"
+        );
+
+        // The byte budget (not the row count) drives paging here: with 10
+        // rows of ~6.7 MB JSON each and a 16 MB budget, each page holds ~2
+        // rows — well under the 1000-row limit. If no page is short, the
+        // budget threshold is not actually firing (e.g. MAX_RESPONSE_BYTES
+        // is usize::MAX).
+        if has_more && rows.len() < 1000 {
+            saw_short_page = true;
+        }
+
+        for row in rows {
+            let arr = row.as_array().unwrap();
+            seen.push(arr[0].as_i64().unwrap());
+            // The bytea value should be a BLOB string with the full 5 MB size.
+            let blob_str = arr[1].as_str().expect("bytea is a BLOB string");
+            assert!(
+                blob_str.starts_with("BLOB:5000000:"),
+                "page {page}: bytea size header: {blob_str}"
+            );
+        }
+
+        if !has_more {
+            break;
+        }
+        page += 1;
+        if page > 20 {
+            panic!(
+                "byte-budget paging did not terminate; seen {} rows",
+                seen.len()
+            );
+        }
+    }
+
+    // The byte budget must actually fire — at least one page was short
+    // (fewer rows than the 1000-row limit) with has_more=true.
+    assert!(
+        saw_short_page,
+        "byte budget should cap at least one page below the 1000-row limit"
+    );
+
+    // Every row exactly once, in order — MOVE BACKWARD rewound unreturned rows
+    // so none were skipped, and the cursor's stable order means no repeats.
+    assert_eq!(seen.len(), 10, "saw 10 rows total: {seen:?}");
+    for (i, &id) in seen.iter().enumerate() {
+        assert_eq!(
+            id,
+            (i + 1) as i64,
+            "row {} is id {} (expected {}): out of order",
+            i,
+            id,
+            i + 1
+        );
+    }
+
+    // Release the session (ROLLBACK drops the cursor).
+    let release_req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        "session_id": session,
+    });
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        release_session(json!(99), &release_req),
+    )
+    .await;
+
+    let _ = client::execute_typed(&params, &format!("DROP TABLE IF EXISTS {table}"), &[]).await;
+    let key = connection_key(&params);
+    POOLS.lock().unwrap().remove(&key);
+}
+
+/// A single row larger than the byte budget still goes out as one response
+/// (always-at-least-one rule, #215): a ~17.3 MB bytea in a 16 MB budget returns
+/// as one row on its own page, has_more=false. The row's JSON (13 MB bytea →
+/// ~17.3 MB base64 + BLOB prefix) exceeds MAX_RESPONSE_BYTES (16 MB), so the
+/// budget check fires — but the `!result_rows.is_empty()` guard ensures the
+/// first row is always included regardless of size.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn read_rows_session_cursor_returns_one_oversized_row_alone() {
+    use crate::client;
+    use crate::handlers::copy::read_rows;
+    use crate::handlers::query::release_session;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password())
+        .expect("PG_PLUGIN_TEST_HOST not set — set PG_PLUGIN_TEST_HOST=127.0.0.1 (and optionally PG_PLUGIN_TEST_PORT/USER/DB) to run live tests");
+
+    let table = format!(
+        "plugin_test_215_oversized_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let session = format!("copy_{}", uuid::Uuid::new_v4().simple());
+
+    // 13 MB bytea → ~17.3 MB base64 JSON, exceeding the 16 MB budget. This
+    // exercises the always-at-least-one rule: the first row exceeds the budget
+    // but is still returned (the budget check skips the first row).
+    let blob_oversized = "decode(repeat('CD', 13000000), 'hex')".to_string();
+    for stmt in [
+        format!("DROP TABLE IF EXISTS {table}"),
+        format!("CREATE TABLE {table} (id int primary key, data bytea)"),
+        format!("INSERT INTO {table} (id, data) VALUES (1, {blob_oversized})"),
+    ] {
+        client::execute_typed(&params, &stmt, &[])
+            .await
+            .unwrap_or_else(|e| panic!("setup failed ({stmt}): {e}"));
+    }
+
+    let req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        "session_id": session,
+        "query": format!("SELECT id, data FROM {table} ORDER BY id"),
+        "limit": 1000,
+        "page": 1,
+    });
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        read_rows(json!(1), &req),
+    )
+    .await
+    .expect("read_rows hung");
+    assert!(resp.get("error").is_none(), "oversized row: {resp}");
+    let rows = resp["result"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "one oversized row on its own page: {rows:?}");
+    let has_more = resp["result"]["has_more"].as_bool().unwrap();
+    assert!(
+        !has_more,
+        "single row exhausted the cursor: has_more should be false"
+    );
+    let blob_str = rows[0].as_array().unwrap()[1]
+        .as_str()
+        .expect("bytea BLOB string");
+    assert!(
+        blob_str.starts_with("BLOB:13000000:"),
+        "bytea size header (13 MB = 13000000 bytes): {blob_str}"
+    );
+
+    let release_req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        "session_id": session,
+    });
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        release_session(json!(99), &release_req),
+    )
+    .await;
+
+    let _ = client::execute_typed(&params, &format!("DROP TABLE IF EXISTS {table}"), &[]).await;
+    let key = connection_key(&params);
+    POOLS.lock().unwrap().remove(&key);
+}
+
+/// `insert_records` with `on_conflict: "skip"` appends `ON CONFLICT DO
+/// NOTHING`: rows that conflict with an existing PK are skipped (not errored),
+/// and the response reports `affected_rows` (inserted) and `skipped` (#214
+/// item 3). A `fail`-mode insert into the same conflicting state errors.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn insert_records_on_conflict_skip_reports_inserted_and_skipped() {
+    use crate::client;
+    use crate::handlers::copy::insert_records;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password())
+        .expect("PG_PLUGIN_TEST_HOST not set — set PG_PLUGIN_TEST_HOST=127.0.0.1 (and optionally PG_PLUGIN_TEST_PORT/USER/DB) to run live tests");
+
+    let table = format!("plugin_test_214_skip_{}", uuid::Uuid::new_v4().simple());
+    for stmt in [
+        format!("DROP TABLE IF EXISTS {table}"),
+        format!("CREATE TABLE {table} (id int primary key, val int)"),
+        // Row id=1 already exists — the copy's id=1 will conflict.
+        format!("INSERT INTO {table} (id, val) VALUES (1, 100)"),
+    ] {
+        client::execute_typed(&params, &stmt, &[])
+            .await
+            .unwrap_or_else(|e| panic!("setup failed ({stmt}): {e}"));
+    }
+
+    let conn = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+    });
+    // Two rows: id=1 conflicts (skipped), id=2 inserts (affected).
+    let req = {
+        let mut r = conn.clone();
+        r["table"] = json!(table.clone());
+        r["rows"] = json!([{"id": 1, "val": 10}, {"id": 2, "val": 20}]);
+        r["on_conflict"] = json!("skip");
+        r
+    };
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        insert_records(json!(1), &req),
+    )
+    .await
+    .expect("insert_records hung");
+    assert!(resp.get("error").is_none(), "skip mode: {resp}");
+    assert_eq!(
+        resp["result"],
+        json!({ "affected_rows": 1, "skipped": 1 }),
+        "1 inserted (id=2), 1 skipped (id=1 conflicts): {resp}"
+    );
+
+    // The existing row 1 was NOT overwritten (val stays 100); row 2 was inserted.
+    let rows = client::query_rows(
+        &params,
+        &format!("SELECT id, val FROM {table} ORDER BY id"),
+        &[],
+    )
+    .await
+    .unwrap();
+    let r1: (i32, i32) = (rows[0].try_get(0).unwrap(), rows[0].try_get(1).unwrap());
+    let r2: (i32, i32) = (rows[1].try_get(0).unwrap(), rows[1].try_get(1).unwrap());
+    assert_eq!(
+        r1,
+        (1, 100),
+        "row 1 untouched (skip, not overwrite): {r1:?}"
+    );
+    assert_eq!(r2, (2, 20), "row 2 inserted: {r2:?}");
+
+    // fail mode into the same conflicting state errors (SQLSTATE 23505).
+    let fail_req = {
+        let mut r = conn.clone();
+        r["table"] = json!(table.clone());
+        r["rows"] = json!([{"id": 1, "val": 999}]);
+        // omit on_conflict → defaults to "fail"
+        r
+    };
+    let fail_resp = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        insert_records(json!(2), &fail_req),
+    )
+    .await
+    .expect("insert_records fail hung");
+    assert!(
+        fail_resp.get("error").is_some(),
+        "fail mode should error on conflict: {fail_resp}"
+    );
+
+    let _ = client::execute_typed(&params, &format!("DROP TABLE IF EXISTS {table}"), &[]).await;
     let key = connection_key(&params);
     POOLS.lock().unwrap().remove(&key);
 }

@@ -236,6 +236,93 @@ mod bind_pg_value_tests {
         assert_eq!(bound.sql, "CAST($1 AS numeric)");
     }
 
+    /// A 38-digit numeric value that `rust_decimal::Decimal` cannot hold (the
+    /// old `s.parse::<Decimal>()` path rejected it) must still bind for the
+    /// table-copy write side (#214 item 1). The TEXT+CAST path has no such
+    /// ceiling — PostgreSQL parses the full-precision decimal text.
+    #[test]
+    fn numeric_column_binds_a_38_digit_string_via_text_cast() {
+        let options = BindOptions {
+            column_type: Some("numeric"),
+            enum_type: None,
+            allow_default: false,
+            hstore_oid: None,
+        };
+        let wide = "12345678901234567890123456789012345678.1234567890";
+        let bound = bind_pg_value(json!(wide), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS numeric)");
+        let (_, pg_type) = bound.param.unwrap();
+        assert_eq!(pg_type, tokio_postgres::types::Type::TEXT);
+    }
+
+    /// `NaN` (which `Decimal` cannot represent) binds through the TEXT+CAST
+    /// path; `CAST('NaN' AS numeric)` is the round-trip pair of `read_rows`'
+    /// `PgNumeric` `NaN` output.
+    #[test]
+    fn numeric_column_binds_nan_string() {
+        let options = BindOptions {
+            column_type: Some("numeric"),
+            enum_type: None,
+            allow_default: false,
+            hstore_oid: None,
+        };
+        let bound = bind_pg_value(json!("NaN"), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS numeric)");
+        let (_, pg_type) = bound.param.unwrap();
+        assert_eq!(pg_type, tokio_postgres::types::Type::TEXT);
+    }
+
+    /// `DECIMAL` is an alias for `NUMERIC` and takes the same TEXT+CAST path.
+    #[test]
+    fn decimal_column_binds_a_wide_string_via_text_cast() {
+        let options = BindOptions {
+            column_type: Some("decimal"),
+            enum_type: None,
+            allow_default: false,
+            hstore_oid: None,
+        };
+        let bound =
+            bind_pg_value(json!("99999999999999999999999999999999999999"), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS numeric)");
+        let (_, pg_type) = bound.param.unwrap();
+        assert_eq!(pg_type, tokio_postgres::types::Type::TEXT);
+    }
+
+    /// `looks_like_numeric_literal` must reject non-numeric garbage for a
+    /// NUMERIC column (the guard's whole purpose — keeps the PK-path's
+    /// client-side rejection) (#214 review finding: this was untested).
+    #[test]
+    fn numeric_column_rejects_non_numeric_garbage() {
+        let options = BindOptions {
+            column_type: Some("numeric"),
+            enum_type: None,
+            allow_default: false,
+            hstore_oid: None,
+        };
+        assert!(bind_pg_value(json!("abc"), 1, &options).is_err());
+        assert!(bind_pg_value(json!("1.2.3"), 1, &options).is_err());
+        assert!(bind_pg_value(json!("1e"), 1, &options).is_err());
+    }
+
+    /// `looks_like_numeric_literal` edge forms that ARE valid numeric
+    /// literals and must bind (not be rejected) (#214 review finding).
+    #[test]
+    fn numeric_column_accepts_edge_form_numeric_literals() {
+        let options = BindOptions {
+            column_type: Some("numeric"),
+            enum_type: None,
+            allow_default: false,
+            hstore_oid: None,
+        };
+        // Exponent form.
+        assert!(bind_pg_value(json!("1e10"), 1, &options).is_ok());
+        assert!(bind_pg_value(json!("1.5e-3"), 1, &options).is_ok());
+        // Leading + sign.
+        assert!(bind_pg_value(json!("+5"), 1, &options).is_ok());
+        // Fraction-only, no integer digits (.5 → valid PostgreSQL numeric).
+        assert!(bind_pg_value(json!(".5"), 1, &options).is_ok());
+    }
+
     #[test]
     fn timestamp_column_string_binds_with_timestamp_cast() {
         let options = BindOptions {
@@ -627,10 +714,13 @@ mod bind_pk_value_tests {
 
     #[test]
     fn numeric_column_string_value_casts_to_numeric() {
+        // After the always-TEXT+CAST fix (#214 review), small numerics bind the
+        // exact string as Type::TEXT (not Type::NUMERIC via Decimal) — avoiding
+        // Decimal's silent rounding on high-scale values. The SQL is the same.
         let bound = bind_pk_value(&json!("1500.00"), 2, Some("numeric")).unwrap();
         assert_eq!(bound.sql, "CAST($2 AS numeric)");
         let (_, pg_type) = bound.param.unwrap();
-        assert_eq!(pg_type, tokio_postgres::types::Type::NUMERIC);
+        assert_eq!(pg_type, tokio_postgres::types::Type::TEXT);
     }
 
     #[test]
