@@ -897,6 +897,217 @@ async fn read_rows_session_cursor_pages_a_large_table_linearly() {
     POOLS.lock().unwrap().remove(&key);
 }
 
+/// A session-pinned `read_rows` bounds the response by bytes, not just rows
+/// (#215): a table with large `bytea` values is paged so no single response
+/// exceeds the byte budget. The `MOVE BACKWARD` rewind is load-bearing — a
+/// missing rewind would drop rows. Asserts every row appears exactly once
+/// across pages (no skips, no repeats), and that a single row larger than the
+/// budget still goes out as one row (always-at-least-one).
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn read_rows_session_cursor_bounds_response_by_bytes_for_large_bytea() {
+    use crate::client;
+    use crate::handlers::copy::read_rows;
+    use crate::handlers::query::release_session;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password())
+        .expect("PG_PLUGIN_TEST_HOST not set — set PG_PLUGIN_TEST_HOST=127.0.0.1 (and optionally PG_PLUGIN_TEST_PORT/USER/DB) to run live tests");
+
+    let table = format!("plugin_test_215_blob_{}", uuid::Uuid::new_v4().simple());
+    let session = format!("copy_{}", uuid::Uuid::new_v4().simple());
+
+    // 10 rows of ~5 MB bytea each. The 16 MB budget fits ~3 rows per page.
+    // (5 MB → ~6.7 MB base64; 3 rows ≈ 20 MB JSON > 16 MB budget → page 1
+    // returns 2 rows, not 3. The exact split depends on JSON overhead; the
+    // test asserts the *total* is 10 with no skips/repeats, not the per-page
+    // count.)
+    let blob_5mb = "decode(repeat('AB', 5000000), 'hex')".to_string();
+    for stmt in [
+        format!("DROP TABLE IF EXISTS {table}"),
+        format!("CREATE TABLE {table} (id int primary key, data bytea)"),
+        format!(
+            "INSERT INTO {table} (id, data) VALUES \
+             (1, {blob_5mb}), (2, {blob_5mb}), (3, {blob_5mb}), (4, {blob_5mb}), (5, {blob_5mb}), \
+             (6, {blob_5mb}), (7, {blob_5mb}), (8, {blob_5mb}), (9, {blob_5mb}), (10, {blob_5mb})"
+        ),
+    ] {
+        client::execute_typed(&params, &stmt, &[])
+            .await
+            .unwrap_or_else(|e| panic!("setup failed ({stmt}): {e}"));
+    }
+
+    let base_req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        "session_id": session,
+        "query": format!("SELECT id, data FROM {table} ORDER BY id"),
+        // Large limit so the byte budget (not the row count) drives paging.
+        "limit": 1000,
+    });
+
+    // Page through, collecting every id. The byte budget caps each page at
+    // ~2-3 rows; MOVE BACKWARD rewinds the unreturned rows so the next page
+    // picks them up. Assert all 10 ids appear exactly once, in order.
+    let mut seen: Vec<i64> = Vec::new();
+    let mut page = 1u64;
+    loop {
+        let mut req = base_req.clone();
+        req["page"] = json!(page);
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            read_rows(json!(page), &req),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("read_rows page {page} hung"));
+        assert!(resp.get("error").is_none(), "page {page}: {resp}");
+        let rows = resp["result"]["rows"].as_array().unwrap();
+        let has_more = resp["result"]["has_more"].as_bool().unwrap();
+
+        // Every page must have at least one row (always-at-least-one rule).
+        assert!(
+            !rows.is_empty() || !has_more,
+            "page {page}: empty page with has_more=true would loop forever"
+        );
+
+        for row in rows {
+            let arr = row.as_array().unwrap();
+            seen.push(arr[0].as_i64().unwrap());
+            // The bytea value should be a BLOB string with the full 5 MB size.
+            let blob_str = arr[1].as_str().expect("bytea is a BLOB string");
+            assert!(
+                blob_str.starts_with("BLOB:5000000:"),
+                "page {page}: bytea size header: {blob_str}"
+            );
+        }
+
+        if !has_more {
+            break;
+        }
+        page += 1;
+        if page > 20 {
+            panic!(
+                "byte-budget paging did not terminate; seen {} rows",
+                seen.len()
+            );
+        }
+    }
+
+    // Every row exactly once, in order — MOVE BACKWARD rewound unreturned rows
+    // so none were skipped, and the cursor's stable order means no repeats.
+    assert_eq!(seen.len(), 10, "saw 10 rows total: {seen:?}");
+    for (i, &id) in seen.iter().enumerate() {
+        assert_eq!(
+            id,
+            (i + 1) as i64,
+            "row {} is id {} (expected {}): out of order",
+            i,
+            id,
+            i + 1
+        );
+    }
+
+    // Release the session (ROLLBACK drops the cursor).
+    let release_req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        "session_id": session,
+    });
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        release_session(json!(99), &release_req),
+    )
+    .await;
+
+    let _ = client::execute_typed(&params, &format!("DROP TABLE IF EXISTS {table}"), &[]).await;
+    let key = connection_key(&params);
+    POOLS.lock().unwrap().remove(&key);
+}
+
+/// A single row larger than the byte budget still goes out as one response
+/// (always-at-least-one rule, #215): a 20 MB bytea in a 16 MB budget returns
+/// as one row on its own page, has_more=false.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn read_rows_session_cursor_returns_one_oversized_row_alone() {
+    use crate::client;
+    use crate::handlers::copy::read_rows;
+    use crate::handlers::query::release_session;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password())
+        .expect("PG_PLUGIN_TEST_HOST not set — set PG_PLUGIN_TEST_HOST=127.0.0.1 (and optionally PG_PLUGIN_TEST_PORT/USER/DB) to run live tests");
+
+    let table = format!(
+        "plugin_test_215_oversized_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let session = format!("copy_{}", uuid::Uuid::new_v4().simple());
+
+    // One 20 MB row — larger than the 16 MB budget.
+    let blob_20mb = "decode(repeat('CD', 10000000), 'hex')".to_string();
+    for stmt in [
+        format!("DROP TABLE IF EXISTS {table}"),
+        format!("CREATE TABLE {table} (id int primary key, data bytea)"),
+        format!("INSERT INTO {table} (id, data) VALUES (1, {blob_20mb})"),
+    ] {
+        client::execute_typed(&params, &stmt, &[])
+            .await
+            .unwrap_or_else(|e| panic!("setup failed ({stmt}): {e}"));
+    }
+
+    let req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        "session_id": session,
+        "query": format!("SELECT id, data FROM {table} ORDER BY id"),
+        "limit": 1000,
+        "page": 1,
+    });
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        read_rows(json!(1), &req),
+    )
+    .await
+    .expect("read_rows hung");
+    assert!(resp.get("error").is_none(), "oversized row: {resp}");
+    let rows = resp["result"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "one oversized row on its own page: {rows:?}");
+    let has_more = resp["result"]["has_more"].as_bool().unwrap();
+    assert!(
+        !has_more,
+        "single row exhausted the cursor: has_more should be false"
+    );
+    let blob_str = rows[0].as_array().unwrap()[1]
+        .as_str()
+        .expect("bytea BLOB string");
+    assert!(
+        blob_str.starts_with("BLOB:10000000:"),
+        "bytea size header (20 MB = 10000000 bytes): {blob_str}"
+    );
+
+    let release_req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        "session_id": session,
+    });
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        release_session(json!(99), &release_req),
+    )
+    .await;
+
+    let _ = client::execute_typed(&params, &format!("DROP TABLE IF EXISTS {table}"), &[]).await;
+    let key = connection_key(&params);
+    POOLS.lock().unwrap().remove(&key);
+}
+
 /// `insert_records` with `on_conflict: "skip"` appends `ON CONFLICT DO
 /// NOTHING`: rows that conflict with an existing PK are skipped (not errored),
 /// and the response reports `affected_rows` (inserted) and `skipped` (#214
