@@ -1,0 +1,146 @@
+name: Version suggestion comment
+
+# Posts the comment for version-suggestion.yml. `workflow_run` runs in the base
+# repository with a writable token, also for fork PRs, and GitHub does not block
+# it the way it blocks `pull_request_target` on public repositories (since
+# 2026-12-02). This job never checks out or runs PR code. The artifact it reads
+# comes from a run a fork can influence, so every field is validated before use
+# and the PR number must match the triggering run's own head branch and commit.
+on:
+  workflow_run:
+    workflows: ["Version suggestion"]
+    types: [completed]
+
+jobs:
+  comment:
+    name: Version suggestion comment
+    runs-on: ubuntu-latest
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: version-suggestion
+          path: suggestion
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Validate suggestion, manage comment
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require("fs");
+            const run = context.payload.workflow_run;
+            const s = JSON.parse(fs.readFileSync("suggestion/suggestion.json", "utf8"));
+
+            const ok =
+              Number.isInteger(s.pr) && s.pr > 0 &&
+              typeof s.type === "string" && /^[a-zA-Z]{1,20}$/.test(s.type) &&
+              ["major", "minor", "patch", "none"].includes(s.class) &&
+              ["alpha", "beta", "rc", "stable"].includes(s.channel) &&
+              typeof s.breaking === "boolean" &&
+              /^\d+\.\d+\.\d+(-[a-zA-Z]+\.\d+)?$/.test(s.baseline) &&
+              (s.class === "none" ? s.suggested === "" : /^\d+\.\d+\.\d+(-[a-zA-Z]+\.\d+)?$/.test(s.suggested));
+            if (!ok) {
+              core.setFailed(`Rejected malformed suggestion artifact: ${JSON.stringify(s)}`);
+              return;
+            }
+            const type = s.type;
+
+            // The PR must be the one this run was for: same head commit and an
+            // open PR into main. A fork's `workflow_run.pull_requests` is empty,
+            // so look the PR up and compare instead of trusting the artifact.
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: s.pr,
+            });
+            if (pr.head.sha !== run.head_sha || pr.base.ref !== "main") {
+              core.setFailed(`PR #${s.pr} does not match run ${run.id} (head ${run.head_sha})`);
+              return;
+            }
+
+            const prNumber = s.pr;
+            const classification = s.class;
+            const channel = s.channel;
+            const breaking = s.breaking;
+            const baselineStr = s.baseline;
+            const marker = "<!-- version-suggestion-bot";
+
+            // Find our most recent, not-yet-minimized comment on this PR.
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              per_page: 100,
+            });
+            const ours = comments.filter(c => c.body.includes(marker));
+            const previous = ours.length ? ours[ours.length - 1] : null;
+
+            let previousClassification = null;
+            if (previous) {
+              const m = previous.body.match(/classification=([\w-]+:[\w-]+:[\w-]+)/);
+              previousClassification = m ? m[1] : null;
+            }
+            const currentClassification = `${type}:${classification}:${channel}`;
+
+            async function minimizePrevious() {
+              if (!previous) return;
+              // REST comment objects expose node_id directly — no separate
+              // lookup needed to get the GraphQL node id.
+              await github.graphql(
+                `mutation($id: ID!) { minimizeComment(input: { subjectId: $id, classifier: OUTDATED }) { clientMutationId } }`,
+                { id: previous.node_id }
+              );
+            }
+
+            if (classification === "none") {
+              if (previous && previousClassification !== currentClassification) {
+                // Was suggesting something (or saying "none" for a different
+                // reason/channel), now saying "none" for this reason — say so
+                // once, then stop.
+                await minimizePrevious();
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: prNumber,
+                  body: `No release needed for this PR (\`${type}\`).\n\n${marker} classification=${currentClassification} -->`,
+                });
+              }
+              // Otherwise: never suggested anything, or already said "none" — stay silent.
+              return;
+            }
+
+            if (previous && previousClassification === currentClassification) {
+              // Meaningful classification hasn't changed since the last comment.
+              return;
+            }
+
+            const tag = `v${s.suggested}`;
+
+            await minimizePrevious();
+
+            const breakingNote = breaking ? " (breaking change)" : "";
+            const body = [
+              `### Version suggestion`,
+              ``,
+              `Based on this PR's title (\`${type}\`${breakingNote}) and the \`prerelease:${channel}\` label:`,
+              ``,
+              `| | |`,
+              `|---|---|`,
+              `| Current | \`${baselineStr}\` |`,
+              `| Suggested next tag | \`${tag}\` |`,
+              ``,
+              `This is informational only — no tag or release is created automatically yet.`,
+              ``,
+              `${marker} classification=${currentClassification} -->`,
+            ].join("\n");
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body,
+            });

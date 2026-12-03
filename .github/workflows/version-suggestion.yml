@@ -1,26 +1,25 @@
 name: Version suggestion
 
-# Runs as pull_request_target (not pull_request) so GITHUB_TOKEN gets the
-# base repo's write permissions even on fork PRs — GitHub Actions issues a
-# read-only token for pull_request runs triggered from a fork, no matter
-# what the job's own `permissions:` block requests (see issue #115). Safe
-# here because this job never checks out or executes PR content — it only
-# reads github.event.pull_request.title/body/labels, which are already
-# present on the event payload without a checkout.
+# Computes the next-version suggestion for a PR and saves it as an artifact.
+# The comment itself is posted by version-suggestion-comment.yml, which runs on
+# `workflow_run` with a writable token. That split exists because GitHub blocks
+# `pull_request_target` by default on public repositories since 2026-12-02, and
+# a `pull_request` run from a fork only gets a read-only token (#115).
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     # Default types are opened/synchronize/reopened, which miss title-only
     # edits entirely. labeled/unlabeled added so changing the prerelease:*
     # label alone re-triggers this job.
     types: [opened, edited, reopened, synchronize, labeled, unlabeled]
 
+permissions:
+  contents: read
+
 jobs:
   version-suggestion:
     name: Version suggestion
     runs-on: ubuntu-latest
-    permissions:
-      pull-requests: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -88,17 +87,15 @@ jobs:
           fi
           echo "version=$BASELINE" >> "$GITHUB_OUTPUT"
 
-      - name: Compute suggestion, manage comment
+      - name: Compute suggestion
+        id: suggest
         uses: actions/github-script@v9
+        env:
+          CLASS: ${{ steps.classify.outputs.class }}
+          CHANNEL: ${{ steps.classify.outputs.channel }}
+          BASELINE: ${{ steps.baseline.outputs.version }}
         with:
           script: |
-            const classification = "${{ steps.classify.outputs.class }}";
-            const channel = "${{ steps.classify.outputs.channel }}";
-            const type = "${{ steps.classify.outputs.type }}";
-            const breaking = "${{ steps.classify.outputs.breaking }}" === "true";
-            const baselineStr = "${{ steps.baseline.outputs.version }}";
-            const marker = "<!-- version-suggestion-bot";
-
             function parseVersion(v) {
               const m = v.match(/^(\d+)\.(\d+)\.(\d+)(?:-([a-zA-Z]+)\.(\d+))?$/);
               if (!m) throw new Error(`Cannot parse version: ${v}`);
@@ -137,81 +134,30 @@ jobs:
               return formatVersion({ ...base, stage: channelLabel, stageNum: 1 });
             }
 
-            const prNumber = context.payload.pull_request.number;
+            const cls = process.env.CLASS;
+            core.setOutput("suggested", cls === "none" ? "" : computeNextVersion(process.env.BASELINE, cls, process.env.CHANNEL));
 
-            // Find our most recent, not-yet-minimized comment on this PR.
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: prNumber,
-              per_page: 100,
-            });
-            const ours = comments.filter(c => c.body.includes(marker));
-            const previous = ours.length ? ours[ours.length - 1] : null;
+      - name: Save suggestion for the comment workflow
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          TYPE: ${{ steps.classify.outputs.type }}
+          CLASS: ${{ steps.classify.outputs.class }}
+          CHANNEL: ${{ steps.classify.outputs.channel }}
+          BREAKING: ${{ steps.classify.outputs.breaking }}
+          BASELINE: ${{ steps.baseline.outputs.version }}
+          SUGGESTED: ${{ steps.suggest.outputs.suggested }}
+        run: |
+          mkdir -p suggestion
+          jq -n \
+            --argjson pr "$PR_NUMBER" \
+            --arg type "$TYPE" --arg class "$CLASS" --arg channel "$CHANNEL" \
+            --arg breaking "$BREAKING" --arg baseline "$BASELINE" --arg suggested "$SUGGESTED" \
+            '{pr: $pr, type: $type, class: $class, channel: $channel, breaking: ($breaking == "true"), baseline: $baseline, suggested: $suggested}' \
+            > suggestion/suggestion.json
+          cat suggestion/suggestion.json
 
-            let previousClassification = null;
-            if (previous) {
-              const m = previous.body.match(/classification=([\w-]+:[\w-]+:[\w-]+)/);
-              previousClassification = m ? m[1] : null;
-            }
-            const currentClassification = `${type}:${classification}:${channel}`;
-
-            if (classification === "none") {
-              if (previous && previousClassification !== currentClassification) {
-                // Was suggesting something (or saying "none" for a different
-                // reason/channel), now saying "none" for this reason — say so
-                // once, then stop.
-                await minimizePrevious();
-                await github.rest.issues.createComment({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: prNumber,
-                  body: `No release needed for this PR (\`${type}\`).\n\n${marker} classification=${currentClassification} -->`,
-                });
-              }
-              // Otherwise: never suggested anything, or already said "none" — stay silent.
-              return;
-            }
-
-            if (previous && previousClassification === currentClassification) {
-              // Meaningful classification hasn't changed since the last comment.
-              return;
-            }
-
-            async function minimizePrevious() {
-              if (!previous) return;
-              // REST comment objects expose node_id directly — no separate
-              // lookup needed to get the GraphQL node id.
-              await github.graphql(
-                `mutation($id: ID!) { minimizeComment(input: { subjectId: $id, classifier: OUTDATED }) { clientMutationId } }`,
-                { id: previous.node_id }
-              );
-            }
-
-            const suggested = computeNextVersion(baselineStr, classification, channel);
-            const tag = `v${suggested}`;
-
-            await minimizePrevious();
-
-            const breakingNote = breaking ? " (breaking change)" : "";
-            const body = [
-              `### Version suggestion`,
-              ``,
-              `Based on this PR's title (\`${type}\`${breakingNote}) and the \`prerelease:${channel}\` label:`,
-              ``,
-              `| | |`,
-              `|---|---|`,
-              `| Current | \`${baselineStr}\` |`,
-              `| Suggested next tag | \`${tag}\` |`,
-              ``,
-              `This is informational only — no tag or release is created automatically yet.`,
-              ``,
-              `${marker} classification=${currentClassification} -->`,
-            ].join("\n");
-
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: prNumber,
-              body,
-            });
+      - uses: actions/upload-artifact@v7
+        with:
+          name: version-suggestion
+          path: suggestion/suggestion.json
+          retention-days: 1
