@@ -1465,10 +1465,6 @@ async fn read_rows_session_cursor_full_batch_budget_cut_no_dupes() {
     POOLS.lock().unwrap().remove(&key);
 }
 
-/// `insert_records` with `on_conflict: "skip"` appends `ON CONFLICT DO
-/// NOTHING`: rows that conflict with an existing PK are skipped (not errored),
-/// and the response reports `affected_rows` (inserted) and `skipped` (#214
-/// item 3). A `fail`-mode insert into the same conflicting state errors.
 /// A JSON-array-shaped string copied into a text-family column is stored as
 /// is, not rewritten to the array literal `{1,2,3}` (#225 retest).
 #[tokio::test]
@@ -1526,6 +1522,227 @@ async fn insert_records_keeps_json_array_shaped_text_in_text_columns() {
     let _ = client::execute_typed(&params, &format!("DROP TABLE {table}"), &[]).await;
 }
 
+/// The session path keeps reporting `columns` on every page, including for an
+/// empty result, accepts a statement ending in `;`, and recovers after a first
+/// page that fails (#225 review).
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn read_rows_session_reports_columns_on_every_page_and_recovers_from_errors() {
+    use crate::handlers::copy::read_rows;
+    use crate::handlers::query::release_session;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password()).expect("PG_PLUGIN_TEST_HOST not set");
+    let conn = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+    });
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let want = json!([{"name": "g", "type": "int4", "oid": 23}, {"name": "d", "type": "date", "oid": 1082}]);
+    let read = |sid: String, query: &str, page: u64| {
+        let mut r = conn.clone();
+        r["query"] = json!(query);
+        r["session_id"] = json!(sid);
+        r["page"] = json!(page);
+        r["limit"] = json!(2);
+        async move { read_rows(json!(1), &r).await }
+    };
+    let release = |sid: String| {
+        let conn = conn.clone();
+        async move { release_session(json!(2), &json!({"session_id": sid, "params": conn})).await }
+    };
+
+    // Three pages; the statement ends in `;` and a comment.
+    let sid = format!("cols225_{tag}");
+    let q = "SELECT g, date '2024-01-01' + g AS d FROM generate_series(1, 5) g; -- end";
+    for page in 1..=3 {
+        let resp = read(sid.clone(), q, page).await;
+        assert_eq!(resp["result"]["columns"], want, "page {page}: {resp}");
+    }
+    release(sid.clone()).await;
+
+    // Empty result.
+    let sid = format!("empty225_{tag}");
+    let empty = "SELECT g, date '2024-01-01' + g AS d FROM generate_series(1, 5) g WHERE false";
+    for page in 1..=2 {
+        let resp = read(sid.clone(), empty, page).await;
+        assert_eq!(resp["result"]["columns"], want, "empty page {page}: {resp}");
+        assert_eq!(resp["result"]["rows"], json!([]), "{resp}");
+    }
+    release(sid.clone()).await;
+
+    // A first page that fails leaves nothing pinned: the same session id then
+    // starts cleanly instead of finding an aborted transaction (25P02).
+    let sid = format!("fail225_{tag}");
+    let resp = read(
+        sid.clone(),
+        "SELECT * FROM plugin_test_225_missing_table",
+        1,
+    )
+    .await;
+    assert!(resp.get("error").is_some(), "{resp}");
+    let resp = read(sid.clone(), q, 1).await;
+    assert_eq!(
+        resp["result"]["columns"], want,
+        "after a failed first page: {resp}"
+    );
+    release(sid).await;
+    POOLS.lock().unwrap().remove(&connection_key(&params));
+}
+
+/// Fixes from the #225 review, on the paths the host reaches: a bytea cell
+/// edit with an unresolved `BLOB_FILE_REF:` errors instead of storing the
+/// reference text, a hash-shaped string stays as is in a text column, hstore
+/// and a user-defined range round-trip through `read_rows` → `insert_records`,
+/// and the read ignores a startup script's `bytea_output`/`TimeZone`.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn copy_review_fixes_hold_on_a_live_server() {
+    use crate::client;
+    use crate::handlers::copy::{insert_records, read_rows};
+    use crate::handlers::crud::insert_record;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password()).expect("PG_PLUGIN_TEST_HOST not set");
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let (src, dst, rng) = (
+        format!("plugin_test_225r_src_{tag}"),
+        format!("plugin_test_225r_dst_{tag}"),
+        format!("plugin_test_225r_fr_{tag}"),
+    );
+    let comp = format!("plugin_test_225r_pt_{tag}");
+    let cols = format!(
+        "id int primary key, t text, h hstore, r {rng}, by bytea, ba bytea[], tz timestamptz, \
+         d date, iv interval, c {comp}"
+    );
+    for stmt in [
+        "CREATE EXTENSION IF NOT EXISTS hstore".to_string(),
+        format!("CREATE TYPE {rng} AS RANGE (subtype = float8)"),
+        format!("CREATE TYPE {comp} AS (x int, y text)"),
+        format!("CREATE TABLE {src} ({cols})"),
+        format!("CREATE TABLE {dst} ({cols})"),
+        format!(
+            "INSERT INTO {src} VALUES (1, '5d41402abc4b2a76b9719d911017c592', \
+             'a=>1, b=>NULL', '[1.5,2.5]', '\\x00ff', ARRAY['\\x01ff'::bytea], \
+             '2024-06-01 12:00:00+00', '2024-06-01', '14 months', '(1,a)')"
+        ),
+    ] {
+        client::execute_typed(&params, &stmt, &[])
+            .await
+            .unwrap_or_else(|e| panic!("setup failed ({stmt}): {e}"));
+    }
+    let conn = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        // Not the read's own settings: the read must not depend on them.
+        "startup_script": "SET bytea_output = 'escape'; SET TimeZone = 'America/New_York'; \
+                           SET DateStyle = 'German, DMY'; SET IntervalStyle = 'sql_standard'",
+    });
+
+    let mut req = conn.clone();
+    req["query"] = json!(format!("SELECT * FROM {src}"));
+    let resp = read_rows(json!(1), &req).await;
+    let result = resp
+        .get("result")
+        .unwrap_or_else(|| panic!("read_rows: {resp}"));
+    let names: Vec<&str> = result["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    let row = result["rows"][0].as_array().unwrap();
+    let at = |n: &str| &row[names.iter().position(|c| *c == n).unwrap()];
+    assert_eq!(
+        *at("ba"),
+        json!("{\"\\\\x01ff\"}"),
+        "bytea_output is pinned to hex"
+    );
+    assert_eq!(
+        *at("tz"),
+        json!("2024-06-01 12:00:00+00"),
+        "TimeZone is pinned to UTC"
+    );
+    assert_eq!(*at("d"), json!("2024-06-01"), "DateStyle is pinned to ISO");
+    assert_eq!(
+        *at("iv"),
+        json!("1 year 2 mons"),
+        "IntervalStyle is pinned to postgres"
+    );
+
+    let obj: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .zip(row)
+        .map(|(c, v)| (c.to_string(), v.clone()))
+        .collect();
+    let mut ins = conn.clone();
+    ins["table"] = json!(dst);
+    ins["schema"] = json!("public");
+    ins["rows"] = json!([obj]);
+    let resp = insert_records(json!(2), &ins).await;
+    assert!(resp.get("error").is_none(), "insert_records: {resp}");
+    let diff = client::query_rows(
+        &params,
+        &format!(
+            "SELECT count(*) FROM ((SELECT t::text FROM {src} t) EXCEPT (SELECT t::text FROM {dst} t)) d"
+        ),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        diff[0].get::<_, i64>(0),
+        0,
+        "copied row differs from source"
+    );
+
+    // A file reference the plugin can't resolve is an error, not stored text.
+    let mut edit = conn.clone();
+    edit["table"] = json!(dst);
+    edit["schema"] = json!("public");
+    edit["data"] = json!({"id": 2, "by": "BLOB_FILE_REF:10:application/octet-stream:/tmp/x.bin"});
+    let resp = insert_record(json!(3), &edit).await;
+    assert!(
+        resp.get("error").is_some(),
+        "BLOB_FILE_REF was accepted: {resp}"
+    );
+    let stored = client::query_rows(
+        &params,
+        &format!("SELECT count(*) FROM {dst} WHERE id = 2"),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(stored[0].get::<_, i64>(0), 0);
+
+    // Row editing passes the column's type too: a composite cell's text is
+    // cast to it instead of failing as text.
+    edit["data"] = json!({"id": 3, "c": "(2,b)"});
+    let resp = insert_record(json!(4), &edit).await;
+    assert!(
+        resp.get("error").is_none(),
+        "insert_record composite: {resp}"
+    );
+
+    for stmt in [
+        format!("DROP TABLE IF EXISTS {src}"),
+        format!("DROP TABLE IF EXISTS {dst}"),
+        format!("DROP TYPE IF EXISTS {rng}"),
+        format!("DROP TYPE IF EXISTS {comp}"),
+    ] {
+        let _ = client::execute_typed(&params, &stmt, &[]).await;
+    }
+    POOLS.lock().unwrap().clear();
+}
+
+/// `insert_records` with `on_conflict: "skip"` appends `ON CONFLICT DO
+/// NOTHING`: rows that conflict with an existing PK are skipped (not errored),
+/// and the response reports `affected_rows` (inserted) and `skipped` (#214
+/// item 3). A `fail`-mode insert into the same conflicting state errors.
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
 async fn insert_records_on_conflict_skip_reports_inserted_and_skipped() {
@@ -6262,6 +6479,46 @@ mod podman {
         let _guard = POOLS_TEST_LOCK.lock().await;
         let t = socket_transport();
         exercise_transport(&t, None).await;
+    }
+
+    /// `read_rows` prepares the query to describe its columns. Behind a
+    /// transaction pooler another client may have left statements with the
+    /// same `s{N}` names on the backend; the read must not collide with them
+    /// (`42P05`, #225 review). Pool size 1, so the read lands on that backend.
+    #[tokio::test]
+    #[ignore = "needs the podman PgBouncers (tests/podman/env.sh up: PG_PLUGIN_TEST_POOLER_PORT)"]
+    async fn behind_a_real_transaction_pgbouncer_read_rows_ignores_stale_statement_names() {
+        let _guard = POOLS_TEST_LOCK.lock().await;
+        let t = pooler_transport(env_var("PG_PLUGIN_TEST_POOLER_PORT").parse().unwrap());
+        let mut raw = t.params.clone();
+        raw.pooler_mode = None;
+        let other = crate::client::oneshot_pool_client(&raw).await.unwrap();
+        other
+            .batch_execute(
+                "DEALLOCATE ALL; DO $$ BEGIN FOR i IN 0..50000 LOOP \
+                 EXECUTE 'PREPARE s' || i || ' AS SELECT 1'; END LOOP; END $$",
+            )
+            .await
+            .unwrap();
+        let p = &t.params;
+        let mut conn = serde_json::json!({
+            "driver": "postgresql", "host": p.host, "port": p.port, "database": p.database,
+            "username": p.username, "password": p.password, "ssl_mode": p.ssl_mode,
+            "pooler_mode": "transaction",
+        });
+        conn["query"] = serde_json::json!("SELECT 1 AS a, now() AS b");
+        let mut session = conn.clone();
+        session["session_id"] = serde_json::json!(format!("pgb225_{}", std::process::id()));
+        for (label, req) in [("one-shot", &conn), ("session", &session)] {
+            let resp = crate::handlers::copy::read_rows(serde_json::json!(1), req).await;
+            assert!(resp.get("error").is_none(), "{label}: {resp}");
+        }
+        crate::handlers::query::release_session(
+            serde_json::json!(2),
+            &serde_json::json!({"session_id": session["session_id"], "params": conn}),
+        )
+        .await;
+        let _ = other.batch_execute("DEALLOCATE ALL").await;
     }
 
     #[tokio::test]

@@ -391,8 +391,8 @@ the value is exactly what the server's own output function prints:
   not the 10 KB preview)
 - `money` as `::numeric::text` (`"123.45"`, not a locale-formatted amount)
 - everything else as `::text`: `numeric`, dates and times (full fractional
-  seconds, BC values as `"0043-03-15 BC"`, `infinity`), `timestamptz` with the
-  session offset (`"2026-11-29 13:45:30.345678+00"`), `interval`, `json`/`jsonb`
+  seconds, BC values as `"0043-03-15 BC"`, `infinity`), `timestamptz` in UTC
+  (`"2026-11-29 13:45:30.345678+00"`), `interval`, `json`/`jsonb`
   (exact text, so `1e400`, wide numbers and `json` duplicate keys survive),
   enums, `inet`, and arrays, ranges, multiranges and composites as PostgreSQL
   text (`"{{1,2},{3,4}}"`, `"[2:3]={1,2}"`, `"[1,5)"`, `"(1,2)"`) — not JSON
@@ -401,10 +401,13 @@ the value is exactly what the server's own output function prints:
   conversion; also returned for a result with zero rows
 
 The read transaction sets `DateStyle = 'ISO, MDY'`, `IntervalStyle =
-'postgres'` and `extra_float_digits = 3` with `SET LOCAL`, so the text does not
-depend on the connection's startup script, and always ends with `ROLLBACK`, so
-a query that changes a setting with `set_config(…, false)` cannot leak it into
-the pooled connection.
+'postgres'`, `extra_float_digits = 3`, `bytea_output = 'hex'` and `TimeZone =
+'UTC'` with `SET LOCAL`, so the text does not depend on the connection's
+startup script (`lc_monetary` is not pinned: `money[]` keeps the server's
+locale form), and always ends with `ROLLBACK`, so a query that changes a
+setting with `set_config(…, false)` cannot leak it into the pooled connection.
+Behind a transaction pooler (`pooler_mode = "transaction"`) the read runs on a
+one-shot connection and starts with `DEALLOCATE ALL`, like `execute_query`.
 
 With a `session_id`, the first page opens a `BEGIN ISOLATION LEVEL REPEATABLE
 READ READ ONLY` transaction on a pinned connection; subsequent pages reuse
@@ -416,9 +419,10 @@ and is clamped to 1..`MAX_PAGE_SIZE`; a negative or non-integer `limit` is
 rejected with `-32602` instead of falling back to the default.
 
 With a `session_id`, a single response is bounded by a 16 MB byte budget
-(`MAX_RESPONSE_BYTES`): rows are fetched one at a time from the cursor and
-accumulated until adding the next would exceed the budget, at which point
-the over-budget row is rewound (`MOVE BACKWARD`) for the next page and
+(`MAX_RESPONSE_BYTES`): a page is fetched from the cursor in one `FETCH
+FORWARD` and rows are accumulated until adding the next would exceed the
+budget, at which point the over-budget row and the rest are rewound (`MOVE
+BACKWARD`) for the next page and
 `has_more` reports `true`. A single row larger than the budget still goes
 out as its own response — at least one row is always returned. The budget
 keeps a page of large `bytea` values from producing a response larger than
@@ -440,11 +444,14 @@ the same keys (a row missing a column is an error, not a silent NULL). The
 value — `bytea`, full-precision timestamps, `numeric`, etc.
 
 A value that no earlier step of the cascade recognizes (an array with explicit
-lower bounds, a composite, a range, …) is bound as text and cast to the
-column's schema-qualified type, `CAST($N AS public.point2d)`, so the text
-`read_rows` returns for it is parsed by the target's own input function. Text
-columns are never cast. A `jsonb[]` array may contain JSON objects; each one
-is written as its JSON text.
+lower bounds, a composite, a range, hstore text, …) is bound as text and cast
+to the column's schema-qualified type, `CAST($N AS public.point2d)`, so the
+text `read_rows` returns for it is parsed by the target's own input function.
+A known text column takes its value as is: no shape-based guess (a UUID-shaped
+hash, a JSON-array-shaped string, `POINT(…)`, `ST_…(…)`) applies to it. A
+`bytea` column takes only the `BLOB:` wire format; any other string is an
+error. A `jsonb[]` array may contain JSON objects; each one is written as its
+JSON text.
 
 ## Building from Source
 

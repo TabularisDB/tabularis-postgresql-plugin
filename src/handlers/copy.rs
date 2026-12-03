@@ -59,11 +59,45 @@ pub fn clear_copy_session_query(session_id: &str) {
 
 /// Pins the server's text output format for the read, so values don't depend
 /// on the connection's startup script: ISO dates, `postgres` intervals,
-/// shortest-exact floats, hex bytea. `SET LOCAL` — reverted when the read
-/// transaction ends.
+/// shortest-exact floats (PostgreSQL 12+), hex bytea, UTC offsets. `SET LOCAL`
+/// — reverted when the read transaction ends. `lc_monetary` is not pinned:
+/// scalar `money` is read as `::numeric::text`, but `money[]` and money inside
+/// a composite keep the server's locale form.
 const TEXT_OUTPUT_SETTINGS: &str = "SET LOCAL DateStyle = 'ISO, MDY'; \
      SET LOCAL IntervalStyle = 'postgres'; \
-     SET LOCAL extra_float_digits = 3";
+     SET LOCAL extra_float_digits = 3; \
+     SET LOCAL bytea_output = 'hex'; \
+     SET LOCAL TimeZone = 'UTC'";
+
+/// The connection a read runs on. Behind a transaction pooler it is a one-shot
+/// connection, and the read transaction starts with `DEALLOCATE ALL`
+/// ([`clear_pooler_statements`]): `describe_columns` creates a named statement,
+/// whose name can collide with one another client left on the pooler's backend
+/// (`42P05`, #160/#163). A fresh client also has no cached type-lookup
+/// statement for `DEALLOCATE ALL` to invalidate — the same pairing as
+/// `query.rs`'s `pin_pooled_txn` (#225).
+async fn read_client(conn_params: &ConnectionParams) -> Result<PgClient, String> {
+    if conn_params.is_transaction_pooler() {
+        client::oneshot_pool_client(conn_params).await
+    } else {
+        client::get_pool_client(conn_params).await
+    }
+}
+
+/// `DEALLOCATE ALL` inside the open read transaction behind a transaction
+/// pooler (see [`read_client`]); a no-op otherwise.
+async fn clear_pooler_statements(
+    pg_client: &PgClient,
+    conn_params: &ConnectionParams,
+) -> Result<(), String> {
+    if conn_params.is_transaction_pooler() {
+        pg_client
+            .batch_execute("DEALLOCATE ALL")
+            .await
+            .map_err(|e| format!("read_rows: setup failed: {}", client::format_pg_error(&e)))?;
+    }
+    Ok(())
+}
 
 /// How `read_rows` returns one column of the source query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,9 +318,9 @@ async fn run_read_rows(
 /// the table changes between pages. The host uses `session_id` when it needs
 /// a stable snapshot.
 ///
-/// The read runs inside a `BEGIN READ ONLY`/`COMMIT` wrapper so the optional
-/// `schema` filter (`SET LOCAL search_path`) takes effect — `SET LOCAL`
-/// outside a transaction is a no-op.
+/// The read runs inside a `BEGIN READ ONLY`/`ROLLBACK` wrapper so the optional
+/// `schema` filter and the output settings (`SET LOCAL`) take effect — `SET
+/// LOCAL` outside a transaction is a no-op.
 async fn run_one_shot(
     conn_params: &ConnectionParams,
     query: &str,
@@ -296,7 +330,7 @@ async fn run_one_shot(
     id: &Value,
 ) -> Result<Value, String> {
     let cancel_guard = crate::cancel::CancelGuard::reserve(id.as_u64());
-    let pg_client = client::get_pool_client(conn_params).await?;
+    let pg_client = read_client(conn_params).await?;
     cancel_guard.attach(&pg_client, conn_params.clone());
 
     pg_client
@@ -305,6 +339,7 @@ async fn run_one_shot(
         .map_err(|e| format!("read_rows: BEGIN failed: {}", client::format_pg_error(&e)))?;
 
     let result = async {
+        clear_pooler_statements(&pg_client, conn_params).await?;
         pg_client
             .batch_execute(TEXT_OUTPUT_SETTINGS)
             .await
@@ -341,7 +376,7 @@ async fn run_one_shot(
 /// Session-pinned snapshot read: the first call for a session (no connection
 /// was already pinned) opens a `REPEATABLE READ READ ONLY` transaction on a
 /// pinned connection and `DECLARE`s a `SCROLL` server-side cursor from the
-/// host's `query`, then `FETCH FORWARD 1`s per row (bounded by a byte
+/// host's `query`, then `FETCH FORWARD`s a page at a time (bounded by a byte
 /// budget). Subsequent pages — and retried `page=1` calls — reuse the pinned
 /// connection and `FETCH FORWARD` from the same cursor. The cursor lives and
 /// dies with the pinned transaction, so `release_session` (ROLLBACK) drops it
@@ -378,7 +413,7 @@ async fn run_snapshot(
             client
         }
         None => {
-            let client = client::get_pool_client(conn_params).await?;
+            let client = read_client(conn_params).await?;
             cancel_guard.attach(&client, conn_params.clone());
             client.batch_execute(BEGIN_SNAPSHOT).await.map_err(|e| {
                 // The connection is not yet pinned; on error it returns to the
@@ -424,6 +459,7 @@ async fn run_snapshot(
     // resolves names under it. Skip on later pages — already in effect.
     if needs_declare {
         let declared = async {
+            clear_pooler_statements(&pg_client, conn_params).await?;
             pg_client
                 .batch_execute(TEXT_OUTPUT_SETTINGS)
                 .await

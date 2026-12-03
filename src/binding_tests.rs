@@ -302,7 +302,7 @@ mod bind_pg_value_tests {
 
     /// `NaN` (which `Decimal` cannot represent) binds through the TEXT+CAST
     /// path; `CAST('NaN' AS numeric)` is the round-trip pair of `read_rows`'
-    /// `PgNumeric` `NaN` output.
+    /// `numeric::text` `NaN` output.
     #[test]
     fn numeric_column_binds_nan_string() {
         let options = BindOptions {
@@ -1389,6 +1389,74 @@ mod cast_type_fallback_tests {
         assert_eq!(bound.sql, "ARRAY[1, 2, 3]");
         let bound = bind_pg_value(json!("[1,2,3]"), 1, &BindOptions::default()).unwrap();
         assert_eq!(bound.sql, "ARRAY[1, 2, 3]");
+    }
+
+    #[test]
+    fn shape_guesses_do_not_apply_to_text_columns() {
+        // An md5 hash is not a uuid, `POINT(1 2)` is not WKT and `ST_Pete (x)`
+        // is not SQL in a text column: each is stored as is (#225 review).
+        for s in [
+            "5d41402abc4b2a76b9719d911017c592",
+            "POINT(1 2)",
+            "ST_Petersburg (Russia)",
+        ] {
+            let bound = bind_pg_value(json!(s), 1, &opts("text", "pg_catalog.text")).unwrap();
+            assert_eq!(bound.sql, "$1", "{s}");
+        }
+    }
+
+    #[test]
+    fn shape_guesses_still_apply_to_unknown_column_types() {
+        let none = BindOptions::default();
+        let uuid = bind_pg_value(json!("5d41402abc4b2a76b9719d911017c592"), 1, &none).unwrap();
+        assert_eq!(uuid.sql, "CAST($1 AS uuid)");
+        let wkt = bind_pg_value(json!("POINT(1 2)"), 1, &none).unwrap();
+        assert_eq!(wkt.sql, "ST_GeomFromText($1)");
+    }
+
+    #[test]
+    fn a_user_defined_range_with_array_shaped_text_casts_to_the_range() {
+        // `[1.5,2.5]` parses as JSON, but it is a range's text, not an array.
+        let bound = bind_pg_value(
+            json!("[1.5,2.5]"),
+            1,
+            &opts("floatrange", "public.floatrange"),
+        )
+        .unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS public.floatrange)");
+    }
+
+    #[test]
+    fn a_bytea_column_rejects_strings_that_are_not_the_blob_wire_format() {
+        // Cast to bytea, these would store the string's own bytes (#225 review).
+        for s in [
+            "BLOB_FILE_REF:10:application/octet-stream:/tmp/x.bin",
+            "BLOB:3:application/octet-stream:@@@notbase64@@@",
+            "plain text",
+        ] {
+            let err = bind_pg_value(json!(s), 1, &opts("bytea", "pg_catalog.bytea")).unwrap_err();
+            assert!(err.contains("bytea column"), "{s}: {err}");
+        }
+        let ok = bind_pg_value(
+            json!("BLOB:3:application/octet-stream:AAEC"),
+            1,
+            &opts("bytea", "pg_catalog.bytea"),
+        )
+        .unwrap();
+        assert_eq!(ok.param.unwrap().1, tokio_postgres::types::Type::BYTEA);
+    }
+
+    #[test]
+    fn hstore_text_casts_to_the_hstore_type() {
+        let options = BindOptions {
+            column_type: Some("hstore"),
+            cast_type: Some("public.hstore"),
+            hstore_oid: Some(16_500),
+            ..BindOptions::default()
+        };
+        let bound = bind_pg_value(json!(r#""a"=>"1", "b"=>NULL"#), 1, &options).unwrap();
+        assert_eq!(bound.sql, "CAST($1 AS public.hstore)");
+        assert_eq!(bound.param.unwrap().1, tokio_postgres::types::Type::TEXT);
     }
 
     #[test]
