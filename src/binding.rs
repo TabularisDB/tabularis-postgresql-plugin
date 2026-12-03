@@ -1,6 +1,8 @@
 //! Value binding for INSERT/UPDATE — converts JSON values into SQL fragments
-//! and typed bind parameters, matching the built-in driver's binding cascade
-//! exactly (`src-tauri/src/drivers/postgres/binding.rs`).
+//! and typed bind parameters. Ported from the built-in driver's binding
+//! cascade (`src-tauri/src/drivers/postgres/binding.rs`); since #225 it also
+//! casts unrecognized values to the column's own type and keeps text columns'
+//! values as is, where the built-in guessed from the value's shape.
 //!
 //! Why the explicit `Type` matters: `tokio-postgres`'s `prepare_typed` lets
 //! the caller pin a placeholder's wire type instead of letting the server
@@ -54,6 +56,12 @@ pub struct BindOptions<'a> {
     /// `varbit` and the value needs an explicit cast (#222). `None` when the
     /// column isn't a fixed-length bit type or the length wasn't discovered.
     pub char_max_len: Option<i64>,
+    /// Schema-qualified, already-quoted type of the target column (see
+    /// `client::ColumnTypeInfo::qualified_type`). When a string value reaches
+    /// the end of the cascade for a column whose type takes no text assignment
+    /// (a composite, `jsonb[]`, a domain over one), it is bound as
+    /// `CAST($N AS <cast_type>)` so the type's input function parses it (#225).
+    pub cast_type: Option<&'a str>,
 }
 
 const USE_DEFAULT_SENTINEL: &str = "__USE_DEFAULT__";
@@ -169,7 +177,7 @@ pub fn bind_pg_value(
     // hstore column — bind before the JSON/JSONB check below, since a JSON
     // object destined for hstore must NOT go through the JSON ToSql path.
     if options.column_type == Some("hstore") {
-        return bind_pg_hstore(value, placeholder_idx, options.hstore_oid);
+        return bind_pg_hstore(value, placeholder_idx, options);
     }
 
     // JSON/JSONB columns receiving a native JSON value (object/array/number/bool)
@@ -223,10 +231,14 @@ pub fn bind_pg_value(
 /// Requires the real OID of the `hstore` type in this database (extension-defined,
 /// not a well-known Postgres OID) so the placeholder's `Type` pins it correctly.
 /// Ported from `tabularis#427`'s `bind_pg_hstore`.
+///
+/// A string that is not a JSON object is hstore's own text form (`"a"=>"1"`,
+/// what `read_rows` returns): it is cast to the column's type when that is
+/// known (#225).
 fn bind_pg_hstore(
     value: Value,
     placeholder_idx: usize,
-    hstore_oid: Option<u32>,
+    options: &BindOptions,
 ) -> Result<BoundValue, String> {
     let map = match value {
         Value::Null => {
@@ -240,8 +252,14 @@ fn bind_pg_hstore(
         // The grid's plain-text cell editor doesn't yet know about hstore, so it
         // may round-trip the value as a JSON-encoded string rather than an
         // object. Accept that shape here so editing still works.
-        Value::String(s) => match serde_json::from_str::<Value>(&s) {
-            Ok(Value::Object(map)) => map,
+        Value::String(s) => match (serde_json::from_str::<Value>(&s), options.cast_type) {
+            (Ok(Value::Object(map)), _) => map,
+            (_, Some(cast_type)) => {
+                return Ok(BoundValue {
+                    sql: format!("CAST(${placeholder_idx} AS {cast_type})"),
+                    param: Some((Box::new(s), Type::TEXT)),
+                });
+            }
             _ => {
                 return Err(
                     "hstore column requires a JSON object value, got a string that is not valid JSON"
@@ -257,7 +275,7 @@ fn bind_pg_hstore(
         }
     };
 
-    let oid = hstore_oid.ok_or_else(|| {
+    let oid = options.hstore_oid.ok_or_else(|| {
         "Could not resolve the hstore type OID; is the hstore extension installed?".to_string()
     })?;
     let hmap = hstore_map_from_json_object(map)?;
@@ -363,7 +381,7 @@ fn bind_pg_string(
 
     // 3.5. Column types that need an explicit CAST (no text→type assignment
     // cast). Must run before the BLOB decoder (step 3) and the TEXT fallback
-    // (step 12) — both would bind as TEXT, which PostgreSQL rejects for
+    // (step 13) — both would bind as TEXT, which PostgreSQL rejects for
     // these types. The placeholder is pinned to TEXT so tokio-postgres
     // doesn't fight the CAST (#220 item 4).
     if let Some(bt) = base_type {
@@ -399,6 +417,13 @@ fn bind_pg_string(
                 param: Some((Box::new(bytes), Type::BYTEA)),
             });
         }
+    }
+    // A bytea column takes only the wire format above. Anything else (a
+    // `BLOB_FILE_REF:` the plugin can't resolve, corrupt base64) must fail,
+    // not reach step 12's `CAST(.. AS bytea)`, which would store the string's
+    // own bytes (#225).
+    if base_type == Some("BYTEA") {
+        return Err("bytea column requires a BLOB:<size>:<mime>:<base64> value".to_string());
     }
 
     // 4. Enum column — always coerces through its own type. Any of the later
@@ -436,10 +461,15 @@ fn bind_pg_string(
         }
     }
 
+    // Steps 8-10 guess the target from the value's shape. In a known text
+    // column the value is the text itself: an md5 hash must not become a
+    // uuid, nor `ST_Name (x)` raw SQL (#225).
+    let text_column = base_type.is_some() && is_text_like(base_type);
+
     // 8. Raw SQL function passthrough (e.g. `ST_GeomFromText('POINT(1 2)', 4326)`)
     // — inlined verbatim, no bound parameter, so the function actually
     // executes server-side instead of being stored as its literal text.
-    if is_raw_sql_function(s) {
+    if !text_column && is_raw_sql_function(s) {
         return Ok(BoundValue {
             sql: s.to_string(),
             param: None,
@@ -449,7 +479,7 @@ fn bind_pg_string(
     // 9. WKT geometry literal (e.g. `POINT(1 2)`) — wrapped in
     // `ST_GeomFromText($N)` so PostGIS parses it into a geometry instead of
     // storing the raw WKT text.
-    if is_wkt_geometry(s) {
+    if !text_column && is_wkt_geometry(s) {
         return Ok(BoundValue {
             sql: format!("ST_GeomFromText(${})", placeholder_idx),
             param: Some((Box::new(s.to_string()), Type::TEXT)),
@@ -457,16 +487,20 @@ fn bind_pg_string(
     }
 
     // 10. UUID shape (value-based fallback, independent of column type)
-    if s.parse::<Uuid>().is_ok() {
+    if !text_column && s.parse::<Uuid>().is_ok() {
         return Ok(BoundValue {
             sql: format!("CAST(${} AS uuid)", placeholder_idx),
             param: Some((Box::new(s.to_string()), Type::TEXT)),
         });
     }
 
-    // 11. PG array literal (JSON array embedded in a string, e.g. "[1,2,3]")
+    // 11. PG array literal (JSON array embedded in a string, e.g. "[1,2,3]").
+    // Only for an array column or an unknown type: in a text column `[1,2,3]`
+    // is the value itself, and a user-defined range's text `[1.5,2.5]` is
+    // parsed by step 12's cast to the range type (#225).
     let trimmed = s.trim();
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+    let array_or_unknown = base_type.is_none_or(|bt| bt.starts_with('_'));
+    if array_or_unknown && trimmed.starts_with('[') && trimmed.ends_with(']') {
         if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
             let literal = json_array_to_pg_literal(&arr)?;
             return Ok(BoundValue {
@@ -476,11 +510,43 @@ fn bind_pg_string(
         }
     }
 
-    // 12. Final fallback: plain TEXT
+    // 12. A column whose type isn't text-like: let its input function parse
+    // the value. This is the text `read_rows` returns for composites, arrays,
+    // ranges and other types the steps above don't name (#225). Binding a
+    // TEXT parameter would fail for them anyway (no assignment cast), so this
+    // only changes values that used to error. No typmod: assignment to the
+    // column still enforces length/precision.
+    if let Some(cast_type) = options.cast_type {
+        if !is_text_like(base_type) {
+            return Ok(BoundValue {
+                sql: format!("CAST(${placeholder_idx} AS {cast_type})"),
+                param: Some((Box::new(s.to_string()), Type::TEXT)),
+            });
+        }
+    }
+
+    // 13. Final fallback: plain TEXT
     Ok(BoundValue {
         sql: format!("${}", placeholder_idx),
         param: Some((Box::new(s.to_string()), Type::TEXT)),
     })
+}
+
+/// Text-family target types, which take a plain TEXT parameter as is.
+fn is_text_like(base_type: Option<&str>) -> bool {
+    matches!(
+        base_type,
+        None | Some(
+            "TEXT"
+                | "CHARACTER VARYING"
+                | "VARCHAR"
+                | "CHARACTER"
+                | "CHAR"
+                | "BPCHAR"
+                | "NAME"
+                | "CITEXT"
+        )
+    )
 }
 
 /// Bind a value into an enum column via `CAST($N AS <qualified_enum>)`.
@@ -613,7 +679,9 @@ fn json_array_to_pg_literal(arr: &[Value]) -> Result<String, String> {
             }
             Value::Null => "NULL".to_string(),
             Value::Array(nested) => json_array_to_pg_literal(nested)?,
-            Value::Object(_) => return Err("Unsupported array element type".to_string()),
+            // A JSON object element (a `jsonb[]` value given as objects): its
+            // JSON text, for the `CAST(… AS jsonb[])` around the array (#225).
+            Value::Object(_) => format!("'{}'", elem.to_string().replace('\'', "''")),
         };
         parts.push(part);
     }
@@ -711,7 +779,7 @@ fn bind_pg_numeric_string(
         // the round-trip (a `numeric(40,36)` value would lose precision with
         // no error). Always-TEXT+CAST avoids that: PostgreSQL's own `numeric`
         // parser preserves the full precision, and `NaN`/`Infinity` are
-        // accepted exactly as `read_rows`' `PgNumeric` emits them (#214 item 1
+        // accepted exactly as `read_rows` emits them (`numeric::text`) (#214 item 1
         // + review finding). Mirrors the UUID-shape fallback's TEXT+CAST
         // pattern below. A non-numeric string is still rejected client-side by
         // `looks_like_numeric_literal` so the PK path keeps its early rejection.

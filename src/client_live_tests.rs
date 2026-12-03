@@ -442,10 +442,11 @@ async fn read_rows_returns_lossless_values_for_table_copy() {
         json!("2026-11-29 13:45:30.345678"),
         "timestamp(6): {row:?}"
     );
-    // timestamptz — fractional seconds AND +00:00 offset preserved.
+    // timestamptz — the server's own text: fractional seconds and the
+    // session-TimeZone offset (#225: read as `::text`, not hand-formatted).
     assert_eq!(
         row[2],
-        json!("2026-11-29 13:45:30.345678+00:00"),
+        json!("2026-11-29 13:45:30.345678+00"),
         "timestamptz: {row:?}"
     );
     // bytea >10 KB — full base64 (not the 10 KB preview). The BLOB header's
@@ -462,7 +463,7 @@ async fn read_rows_returns_lossless_values_for_table_copy() {
         payload_len > 14_000,
         "bytea payload should be full (>10KB), got {payload_len} chars"
     );
-    // numeric(38,10) — exact decimal string, full scale (PgNumeric keeps the
+    // numeric(38,10) — exact decimal string, full scale (the server's numeric_out keeps the
     // trailing scale-10 zero that the old rust_decimal path trimmed).
     assert_eq!(
         row[4],
@@ -470,7 +471,7 @@ async fn read_rows_returns_lossless_values_for_table_copy() {
         "numeric(38,10): {row:?}"
     );
     // numeric(48,10) with 38 integer digits — beyond rust_decimal's 96-bit
-    // mantissa; the old lossless path returned Null here. PgNumeric keeps the
+    // mantissa; the old lossless path returned Null here. `::text` keeps the
     // full-precision string (#214 item 1).
     assert_eq!(
         row[5],
@@ -478,7 +479,7 @@ async fn read_rows_returns_lossless_values_for_table_copy() {
         "numeric(48,10) wide: {row:?}"
     );
     // numeric NaN — rust_decimal cannot represent it (the old path returned
-    // Null); PgNumeric returns the "NaN" string (#214 item 1).
+    // Null); `::text` returns the "NaN" string (#214 item 1).
     assert_eq!(row[6], json!("NaN"), "numeric NaN: {row:?}");
     // float8 — native number.
     assert_eq!(row[7], json!(2.5), "float8: {row:?}");
@@ -496,6 +497,219 @@ async fn read_rows_returns_lossless_values_for_table_copy() {
     let _ = client::execute_typed(&params, &format!("DROP TABLE IF EXISTS {table}"), &[]).await;
     let key = connection_key(&params);
     POOLS.lock().unwrap().remove(&key);
+}
+
+/// #225: every value `read_rows` doesn't decode natively must be exactly the
+/// server's own `col::text`, on both the one-shot and the session path — the
+/// shapes #220/#222/#225 found hand-written decoders getting wrong. Then
+/// `insert_records` must write that text back so the copy is identical, and an
+/// empty source must still report `columns`.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn read_rows_returns_the_servers_text_for_every_non_native_type() {
+    use crate::client;
+    use crate::handlers::copy::{insert_records, read_rows};
+    use crate::handlers::query::release_session;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password()).expect("PG_PLUGIN_TEST_HOST not set");
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let (src, dst, ty) = (
+        format!("plugin_test_225_src_{tag}"),
+        format!("plugin_test_225_dst_{tag}"),
+        format!("plugin_test_225_pt_{tag}"),
+    );
+    let cols = "id int primary key, md int[], lb int[], jbig jsonb, jnum jsonb, jdup json, \
+                tz tstzrange, iv14 interval, iv48 interval, comp {ty}, ja jsonb[], m money, \
+                bc date, y10k timestamp, tsbc timestamptz, n numeric, f8 float8, by bytea";
+    for stmt in [
+        format!("DROP TABLE IF EXISTS {src}"),
+        format!("DROP TABLE IF EXISTS {dst}"),
+        format!("DROP TYPE IF EXISTS {ty}"),
+        format!("CREATE TYPE {ty} AS (x int, y text)"),
+        format!("CREATE TABLE {src} ({})", cols.replace("{ty}", &ty)),
+        format!("CREATE TABLE {dst} ({})", cols.replace("{ty}", &ty)),
+        format!(
+            "INSERT INTO {src} VALUES (1, '{{{{1,2}},{{3,4}}}}', '[2:3]={{1,2}}', '1e400', \
+             '{{\"a\": 12345678901234567890123.5}}', '{{\"a\":1,\"a\":2}}', \
+             '[\"2024-01-01 00:00:00+05\",\"2024-02-01 00:00:00+00\")', '14 months', \
+             '48 hours', '(1,\"it''s\")', ARRAY['{{\"k\": 1e400}}'::jsonb, 'null'], 123.45, \
+             '0044-03-15 BC', '10000-01-01 00:00:00', '0050-03-15 12:30:45+00 BC', \
+             '123456789012345678901234567890.123456789', 'NaN', '\\x00ff')"
+        ),
+    ] {
+        client::execute_typed(&params, &stmt, &[])
+            .await
+            .unwrap_or_else(|e| panic!("setup failed ({stmt}): {e}"));
+    }
+
+    let names = [
+        "md", "lb", "jbig", "jnum", "jdup", "tz", "iv14", "iv48", "comp", "ja", "bc", "y10k",
+        "tsbc", "n",
+    ];
+    // The server's own text for each, in a session with the same settings.
+    let expect_sql = format!(
+        "SELECT {} FROM {src}",
+        names.map(|c| format!("{c}::text")).join(", ")
+    );
+    let expected = client::query_rows(&params, &expect_sql, &[]).await.unwrap();
+    let expected: Vec<String> = (0..names.len()).map(|i| expected[0].get(i)).collect();
+
+    let conn = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+    });
+    let mut req = conn.clone();
+    // A trailing comment plus newline, the way a pasted statement ends (#225).
+    req["query"] = json!(format!("SELECT * FROM {src} -- copy\n"));
+    let mut session_req = req.clone();
+    session_req["session_id"] = json!(format!("copy225_{tag}"));
+
+    for (label, r) in [("one-shot", &req), ("session", &session_req)] {
+        let resp = read_rows(json!(1), r).await;
+        let result = resp
+            .get("result")
+            .unwrap_or_else(|| panic!("{label}: read_rows failed: {resp}"));
+        let columns = result["columns"].as_array().unwrap();
+        let row = result["rows"][0].as_array().unwrap();
+        let at = |name: &str| {
+            let i = columns.iter().position(|c| c["name"] == name).unwrap();
+            (&columns[i], &row[i])
+        };
+        for (name, want) in names.iter().zip(&expected) {
+            let (_, got) = at(name);
+            assert_eq!(got, &json!(want), "{label}: {name}");
+        }
+        // Metadata is the source type, not the `text` the value was read as.
+        assert_eq!(at("md").0["type"], "_int4", "{label}");
+        assert_eq!(at("tz").0["type"], "tstzrange", "{label}");
+        // Natives and the special encodings are unchanged.
+        assert_eq!(*at("id").1, json!(1), "{label}");
+        assert_eq!(*at("m").1, json!("123.45"), "{label}");
+        assert_eq!(*at("f8").1, json!("NaN"), "{label}");
+        assert_eq!(
+            *at("by").1,
+            json!("BLOB:2:application/octet-stream:AP8="),
+            "{label}"
+        );
+    }
+    release_session(
+        json!(2),
+        &json!({"session_id": format!("copy225_{tag}"), "params": conn}),
+    )
+    .await;
+
+    // Round trip: write the read values to `dst`, then compare as text.
+    let resp = read_rows(json!(3), &req).await;
+    let result = &resp["result"];
+    let columns: Vec<&str> = result["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    let row = result["rows"][0].as_array().unwrap();
+    let obj: serde_json::Map<String, serde_json::Value> = columns
+        .iter()
+        .zip(row)
+        .map(|(c, v)| (c.to_string(), v.clone()))
+        .collect();
+    let mut ins = conn.clone();
+    ins["table"] = json!(dst);
+    ins["schema"] = json!("public");
+    ins["rows"] = json!([obj]);
+    let resp = insert_records(json!(4), &ins).await;
+    assert!(resp.get("error").is_none(), "insert_records: {resp}");
+    let diff = client::query_rows(
+        &params,
+        &format!(
+            "SELECT count(*) FROM ((SELECT t::text FROM {src} t) EXCEPT (SELECT t::text FROM {dst} t)) d"
+        ),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        diff[0].get::<_, i64>(0),
+        0,
+        "copied row differs from source"
+    );
+
+    // An empty source still reports its columns.
+    let mut empty = conn.clone();
+    empty["query"] = json!(format!("SELECT id, md FROM {src} WHERE false"));
+    let resp = read_rows(json!(5), &empty).await;
+    assert_eq!(
+        resp["result"]["columns"],
+        json!([{"name": "id", "type": "int4", "oid": 23}, {"name": "md", "type": "_int4", "oid": 1007}]),
+        "{resp}"
+    );
+
+    for stmt in [
+        format!("DROP TABLE IF EXISTS {src}"),
+        format!("DROP TABLE IF EXISTS {dst}"),
+        format!("DROP TYPE IF EXISTS {ty}"),
+    ] {
+        let _ = client::execute_typed(&params, &stmt, &[]).await;
+    }
+    POOLS.lock().unwrap().remove(&connection_key(&params));
+}
+
+/// #225: a one-shot `read_rows` that sets a session-level GUC must not leak it
+/// to the next borrower of the pooled connection — the read transaction always
+/// ROLLBACKs — while a GUC from the connection's startup script survives.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn read_rows_one_shot_does_not_leak_session_gucs() {
+    use crate::handlers::copy::read_rows;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let mut params = live_params(&correct_password()).expect("PG_PLUGIN_TEST_HOST not set");
+    params.startup_script = Some("SET application_name = 'startup_225'".into());
+    POOLS.lock().unwrap().remove(&connection_key(&params));
+    let req = |query: &str| {
+        json!({
+            "driver": "postgresql", "host": params.host, "port": params.port,
+            "database": params.database, "username": params.username,
+            "password": params.password, "startup_script": params.startup_script,
+            "query": query,
+        })
+    };
+    let first = |resp: serde_json::Value| resp["result"]["rows"][0].clone();
+
+    let set = first(
+        read_rows(
+            json!(1),
+            &req("SELECT set_config('probe.leak', 'yes', false), pg_backend_pid()"),
+        )
+        .await,
+    );
+    let pid = set[1].clone();
+    for _ in 0..5 {
+        let row = first(
+            read_rows(
+                json!(2),
+                &req(
+                    "SELECT coalesce(current_setting('probe.leak', true), '<unset>'), \
+                      current_setting('application_name'), pg_backend_pid()",
+                ),
+            )
+            .await,
+        );
+        assert_eq!(row[2], pid, "expected the same pooled backend");
+        // After a rollback PostgreSQL keeps the custom GUC's placeholder with
+        // an empty value; what must not survive is the value the query set.
+        assert_ne!(row[0], json!("yes"), "session GUC leaked: {row}");
+        assert_eq!(
+            row[1],
+            json!("startup_225"),
+            "startup script GUC lost: {row}"
+        );
+    }
+    POOLS.lock().unwrap().remove(&connection_key(&params));
 }
 
 /// A `read_rows` with a `session_id` pages through a server-side cursor inside
@@ -1249,6 +1463,280 @@ async fn read_rows_session_cursor_full_batch_budget_cut_no_dupes() {
     let _ = client::execute_typed(&params, &format!("DROP TABLE IF EXISTS {table}"), &[]).await;
     let key = connection_key(&params);
     POOLS.lock().unwrap().remove(&key);
+}
+
+/// A JSON-array-shaped string copied into a text-family column is stored as
+/// is, not rewritten to the array literal `{1,2,3}` (#225 retest).
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn insert_records_keeps_json_array_shaped_text_in_text_columns() {
+    use crate::client;
+    use crate::handlers::copy::insert_records;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password())
+        .expect("PG_PLUGIN_TEST_HOST not set — set PG_PLUGIN_TEST_HOST=127.0.0.1 (and optionally PG_PLUGIN_TEST_PORT/USER/DB) to run live tests");
+
+    let table = format!("plugin_test_225_arrtext_{}", uuid::Uuid::new_v4().simple());
+    client::execute_typed(
+        &params,
+        &format!(
+            "CREATE TABLE {table} (id int primary key, t text, v varchar(20), c char(9), a int[])"
+        ),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let values = ["[1,2,3]", "[]", r#"["a","b"]"#, "[1, 2]"];
+    let rows: Vec<_> = values
+        .iter()
+        .enumerate()
+        .map(|(i, s)| json!({"id": i, "t": s, "v": s, "c": s, "a": "[1,2,3]"}))
+        .collect();
+    let mut req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+    });
+    req["table"] = json!(table.clone());
+    req["rows"] = json!(rows);
+    let resp = insert_records(json!(1), &req).await;
+    assert!(resp.get("error").is_none(), "{resp}");
+
+    let got = client::query_rows(
+        &params,
+        &format!("SELECT t, v, rtrim(c), a::text FROM {table} ORDER BY id"),
+        &[],
+    )
+    .await
+    .unwrap();
+    for (row, s) in got.iter().zip(values) {
+        for col in 0..3 {
+            assert_eq!(row.get::<_, String>(col), s, "column {col}");
+        }
+        // An array column still takes the JSON array form.
+        assert_eq!(row.get::<_, String>(3), "{1,2,3}");
+    }
+    let _ = client::execute_typed(&params, &format!("DROP TABLE {table}"), &[]).await;
+}
+
+/// The session path keeps reporting `columns` on every page, including for an
+/// empty result, accepts a statement ending in `;`, and recovers after a first
+/// page that fails (#225 review).
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn read_rows_session_reports_columns_on_every_page_and_recovers_from_errors() {
+    use crate::handlers::copy::read_rows;
+    use crate::handlers::query::release_session;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password()).expect("PG_PLUGIN_TEST_HOST not set");
+    let conn = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+    });
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let want = json!([{"name": "g", "type": "int4", "oid": 23}, {"name": "d", "type": "date", "oid": 1082}]);
+    let read = |sid: String, query: &str, page: u64| {
+        let mut r = conn.clone();
+        r["query"] = json!(query);
+        r["session_id"] = json!(sid);
+        r["page"] = json!(page);
+        r["limit"] = json!(2);
+        async move { read_rows(json!(1), &r).await }
+    };
+    let release = |sid: String| {
+        let conn = conn.clone();
+        async move { release_session(json!(2), &json!({"session_id": sid, "params": conn})).await }
+    };
+
+    // Three pages; the statement ends in `;` and a comment.
+    let sid = format!("cols225_{tag}");
+    let q = "SELECT g, date '2024-01-01' + g AS d FROM generate_series(1, 5) g; -- end";
+    for page in 1..=3 {
+        let resp = read(sid.clone(), q, page).await;
+        assert_eq!(resp["result"]["columns"], want, "page {page}: {resp}");
+    }
+    release(sid.clone()).await;
+
+    // Empty result.
+    let sid = format!("empty225_{tag}");
+    let empty = "SELECT g, date '2024-01-01' + g AS d FROM generate_series(1, 5) g WHERE false";
+    for page in 1..=2 {
+        let resp = read(sid.clone(), empty, page).await;
+        assert_eq!(resp["result"]["columns"], want, "empty page {page}: {resp}");
+        assert_eq!(resp["result"]["rows"], json!([]), "{resp}");
+    }
+    release(sid.clone()).await;
+
+    // A first page that fails leaves nothing pinned: the same session id then
+    // starts cleanly instead of finding an aborted transaction (25P02).
+    let sid = format!("fail225_{tag}");
+    let resp = read(
+        sid.clone(),
+        "SELECT * FROM plugin_test_225_missing_table",
+        1,
+    )
+    .await;
+    assert!(resp.get("error").is_some(), "{resp}");
+    let resp = read(sid.clone(), q, 1).await;
+    assert_eq!(
+        resp["result"]["columns"], want,
+        "after a failed first page: {resp}"
+    );
+    release(sid).await;
+    POOLS.lock().unwrap().remove(&connection_key(&params));
+}
+
+/// Fixes from the #225 review, on the paths the host reaches: a bytea cell
+/// edit with an unresolved `BLOB_FILE_REF:` errors instead of storing the
+/// reference text, a hash-shaped string stays as is in a text column, hstore
+/// and a user-defined range round-trip through `read_rows` → `insert_records`,
+/// and the read ignores a startup script's `bytea_output`/`TimeZone`.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn copy_review_fixes_hold_on_a_live_server() {
+    use crate::client;
+    use crate::handlers::copy::{insert_records, read_rows};
+    use crate::handlers::crud::insert_record;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password()).expect("PG_PLUGIN_TEST_HOST not set");
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let (src, dst, rng) = (
+        format!("plugin_test_225r_src_{tag}"),
+        format!("plugin_test_225r_dst_{tag}"),
+        format!("plugin_test_225r_fr_{tag}"),
+    );
+    let comp = format!("plugin_test_225r_pt_{tag}");
+    let cols = format!(
+        "id int primary key, t text, h hstore, r {rng}, by bytea, ba bytea[], tz timestamptz, \
+         d date, iv interval, c {comp}"
+    );
+    for stmt in [
+        "CREATE EXTENSION IF NOT EXISTS hstore".to_string(),
+        format!("CREATE TYPE {rng} AS RANGE (subtype = float8)"),
+        format!("CREATE TYPE {comp} AS (x int, y text)"),
+        format!("CREATE TABLE {src} ({cols})"),
+        format!("CREATE TABLE {dst} ({cols})"),
+        format!(
+            "INSERT INTO {src} VALUES (1, '5d41402abc4b2a76b9719d911017c592', \
+             'a=>1, b=>NULL', '[1.5,2.5]', '\\x00ff', ARRAY['\\x01ff'::bytea], \
+             '2024-06-01 12:00:00+00', '2024-06-01', '14 months', '(1,a)')"
+        ),
+    ] {
+        client::execute_typed(&params, &stmt, &[])
+            .await
+            .unwrap_or_else(|e| panic!("setup failed ({stmt}): {e}"));
+    }
+    let conn = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+        // Not the read's own settings: the read must not depend on them.
+        "startup_script": "SET bytea_output = 'escape'; SET TimeZone = 'America/New_York'; \
+                           SET DateStyle = 'German, DMY'; SET IntervalStyle = 'sql_standard'",
+    });
+
+    let mut req = conn.clone();
+    req["query"] = json!(format!("SELECT * FROM {src}"));
+    let resp = read_rows(json!(1), &req).await;
+    let result = resp
+        .get("result")
+        .unwrap_or_else(|| panic!("read_rows: {resp}"));
+    let names: Vec<&str> = result["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    let row = result["rows"][0].as_array().unwrap();
+    let at = |n: &str| &row[names.iter().position(|c| *c == n).unwrap()];
+    assert_eq!(
+        *at("ba"),
+        json!("{\"\\\\x01ff\"}"),
+        "bytea_output is pinned to hex"
+    );
+    assert_eq!(
+        *at("tz"),
+        json!("2024-06-01 12:00:00+00"),
+        "TimeZone is pinned to UTC"
+    );
+    assert_eq!(*at("d"), json!("2024-06-01"), "DateStyle is pinned to ISO");
+    assert_eq!(
+        *at("iv"),
+        json!("1 year 2 mons"),
+        "IntervalStyle is pinned to postgres"
+    );
+
+    let obj: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .zip(row)
+        .map(|(c, v)| (c.to_string(), v.clone()))
+        .collect();
+    let mut ins = conn.clone();
+    ins["table"] = json!(dst);
+    ins["schema"] = json!("public");
+    ins["rows"] = json!([obj]);
+    let resp = insert_records(json!(2), &ins).await;
+    assert!(resp.get("error").is_none(), "insert_records: {resp}");
+    let diff = client::query_rows(
+        &params,
+        &format!(
+            "SELECT count(*) FROM ((SELECT t::text FROM {src} t) EXCEPT (SELECT t::text FROM {dst} t)) d"
+        ),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        diff[0].get::<_, i64>(0),
+        0,
+        "copied row differs from source"
+    );
+
+    // A file reference the plugin can't resolve is an error, not stored text.
+    let mut edit = conn.clone();
+    edit["table"] = json!(dst);
+    edit["schema"] = json!("public");
+    edit["data"] = json!({"id": 2, "by": "BLOB_FILE_REF:10:application/octet-stream:/tmp/x.bin"});
+    let resp = insert_record(json!(3), &edit).await;
+    assert!(
+        resp.get("error").is_some(),
+        "BLOB_FILE_REF was accepted: {resp}"
+    );
+    let stored = client::query_rows(
+        &params,
+        &format!("SELECT count(*) FROM {dst} WHERE id = 2"),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(stored[0].get::<_, i64>(0), 0);
+
+    // Row editing passes the column's type too: a composite cell's text is
+    // cast to it instead of failing as text.
+    edit["data"] = json!({"id": 3, "c": "(2,b)"});
+    let resp = insert_record(json!(4), &edit).await;
+    assert!(
+        resp.get("error").is_none(),
+        "insert_record composite: {resp}"
+    );
+
+    for stmt in [
+        format!("DROP TABLE IF EXISTS {src}"),
+        format!("DROP TABLE IF EXISTS {dst}"),
+        format!("DROP TYPE IF EXISTS {rng}"),
+        format!("DROP TYPE IF EXISTS {comp}"),
+    ] {
+        let _ = client::execute_typed(&params, &stmt, &[]).await;
+    }
+    POOLS.lock().unwrap().clear();
 }
 
 /// `insert_records` with `on_conflict: "skip"` appends `ON CONFLICT DO
@@ -5991,6 +6479,46 @@ mod podman {
         let _guard = POOLS_TEST_LOCK.lock().await;
         let t = socket_transport();
         exercise_transport(&t, None).await;
+    }
+
+    /// `read_rows` prepares the query to describe its columns. Behind a
+    /// transaction pooler another client may have left statements with the
+    /// same `s{N}` names on the backend; the read must not collide with them
+    /// (`42P05`, #225 review). Pool size 1, so the read lands on that backend.
+    #[tokio::test]
+    #[ignore = "needs the podman PgBouncers (tests/podman/env.sh up: PG_PLUGIN_TEST_POOLER_PORT)"]
+    async fn behind_a_real_transaction_pgbouncer_read_rows_ignores_stale_statement_names() {
+        let _guard = POOLS_TEST_LOCK.lock().await;
+        let t = pooler_transport(env_var("PG_PLUGIN_TEST_POOLER_PORT").parse().unwrap());
+        let mut raw = t.params.clone();
+        raw.pooler_mode = None;
+        let other = crate::client::oneshot_pool_client(&raw).await.unwrap();
+        other
+            .batch_execute(
+                "DEALLOCATE ALL; DO $$ BEGIN FOR i IN 0..50000 LOOP \
+                 EXECUTE 'PREPARE s' || i || ' AS SELECT 1'; END LOOP; END $$",
+            )
+            .await
+            .unwrap();
+        let p = &t.params;
+        let mut conn = serde_json::json!({
+            "driver": "postgresql", "host": p.host, "port": p.port, "database": p.database,
+            "username": p.username, "password": p.password, "ssl_mode": p.ssl_mode,
+            "pooler_mode": "transaction",
+        });
+        conn["query"] = serde_json::json!("SELECT 1 AS a, now() AS b");
+        let mut session = conn.clone();
+        session["session_id"] = serde_json::json!(format!("pgb225_{}", std::process::id()));
+        for (label, req) in [("one-shot", &conn), ("session", &session)] {
+            let resp = crate::handlers::copy::read_rows(serde_json::json!(1), req).await;
+            assert!(resp.get("error").is_none(), "{label}: {resp}");
+        }
+        crate::handlers::query::release_session(
+            serde_json::json!(2),
+            &serde_json::json!({"session_id": session["session_id"], "params": conn}),
+        )
+        .await;
+        let _ = other.batch_execute("DEALLOCATE ALL").await;
     }
 
     #[tokio::test]

@@ -197,7 +197,7 @@ instead of reconnecting.
 | `get_triggers` / `get_trigger_definition` / `create_trigger` / `drop_trigger` | Trigger lifecycle |
 | `execute_query` / `execute_query_batch` / `explain_query` | Query execution, multi-statement batches, and query plans. Both query methods accept an optional `session_id` that keeps the connection while an explicit transaction is open, and `manual_commit` for an editor tab in Manual commit (see [Manual commit](#manual-commit)) |
 | `execute_read_only_query` | Same request and response as `execute_query`, run in a transaction the database itself will not let write (see [Protected read-only queries](#protected-read-only-queries)) |
-| `read_rows` | Lossless, optionally-snapshot read for host-driven table-to-table copy (see [Table copy](#table-copy)). Returns full-precision values (`timestamp(6)` fractional seconds, `timestamptz` offset, full `bytea`) plus the PostgreSQL type name + OID per column. An optional `session_id` pins a `REPEATABLE READ READ ONLY` snapshot across pages; release with `release_session`. Gated by the `table_copy` capability |
+| `read_rows` | Lossless, optionally-snapshot read for host-driven table-to-table copy (see [Table copy](#table-copy)). Returns every non-native value as the server's own `::text` output (full `bytea` as base64) plus the PostgreSQL type name + OID per column. An optional `session_id` pins a `REPEATABLE READ READ ONLY` snapshot across pages; release with `release_session`. Gated by the `table_copy` capability |
 | `insert_records` | Batch typed insert for the table-copy write side (see [Table copy](#table-copy)). Reuses the type-aware binding cascade with column types discovered once per batch, in one transaction so a failed batch writes none of its rows. Gated by the `table_copy` capability |
 | `release_session` | Rolls back and releases the connection a session pinned for an open transaction |
 | `commit_session` / `rollback_session` / `get_session_state` | End a session's transaction, or report whether it holds one (see [Manual commit](#manual-commit)) |
@@ -377,46 +377,52 @@ capability. The host gates its Transfer feature on that capability and calls
 preview, drops fractional seconds on `time`/`timestamp`, and drops both the
 fractional seconds and the timezone offset on `timestamptz`. A copy built on that
 format cannot meet the "reject any lossy conversion" rule the table transfer was
-reviewed against. `read_rows` instead returns:
+reviewed against.
 
-- `timestamp(6)` / `time` with full fractional seconds (`HH:MM:SS.ffffff` when
-  nonzero)
-- `timestamptz` with the `+00:00` UTC offset (the wire value is UTC)
-- `bytea` base64-encoded in full (not the 10 KB preview)
-- `numeric`, `int8`, `float8`, `bool`, `text`, `uuid` exactly
-- `json`/`jsonb` as serialized JSON text (so a scalar JSON string
-  `"\"hello\""` round-trips through `insert_records`, not the bare string
-  `"hello"` the display path returns)
-- `float4`/`float8` `NaN` and `±Infinity` as text strings (`"NaN"`,
-  `"Infinity"`, `"-Infinity"` — not `null`, which the display path returns)
-- `date`/`timestamp`/`timestamptz` `infinity`/`-infinity` as text strings (not
-  `null`)
-- `date`/`timestamp`/`timestamptz` BC values in PostgreSQL's `"0043-03-15 BC"`
-  / `"0043-03-15 12:30:45 BC"` format (not the `"-0042-03-15"` astronomical
-  form), so they round-trip through `insert_records`
-- `time '24:00:00'` as the text string `"24:00:00"` (not `null`)
-- `money` as a decimal text string (`"123.45"`, not the integer cents the
-  display path returns)
-- `interval` without normalization (matching PostgreSQL's `interval_out`):
-  `48 hours` stays `"48:00:00"` (not `"2 days"`), `13 months` stays
-  `"13 mons"` (not `"1 year 1 mons"`)
-- arrays decoded element-by-element through the same lossless decoders, so
-  `float8[]` with `NaN`, `timestamptz[]` with `infinity`, `numeric[]` with
-  wide values, `interval[]` etc. all survive the copy
+`read_rows` does not decode values itself where PostgreSQL's text form is the
+contract (issue #225). It runs `prepare` on the query for the column metadata,
+then selects every column that is not a native JSON type through `::text`, so
+the value is exactly what the server's own output function prints:
+
+- native, decoded from the binary wire format: `bool`, `int2`/`int4`/`int8`,
+  `oid` (JSON numbers/booleans), `text`/`varchar`/`bpchar`/`name`, `uuid`
+  (strings), `float4`/`float8` (numbers, with `NaN` and `±Infinity` as the
+  strings `"NaN"`, `"Infinity"`, `"-Infinity"`), and `bytea` (base64 in full,
+  not the 10 KB preview)
+- `money` as `::numeric::text` (`"123.45"`, not a locale-formatted amount)
+- everything else as `::text`: `numeric`, dates and times (full fractional
+  seconds, BC values as `"0043-03-15 BC"`, `infinity`), `timestamptz` in UTC
+  (`"2026-11-29 13:45:30.345678+00"`), `interval`, `json`/`jsonb`
+  (exact text, so `1e400`, wide numbers and `json` duplicate keys survive),
+  enums, `inet`, and arrays, ranges, multiranges and composites as PostgreSQL
+  text (`"{{1,2},{3,4}}"`, `"[2:3]={1,2}"`, `"[1,5)"`, `"(1,2)"`) — not JSON
+  arrays or objects
 - the PostgreSQL type name and OID per column, so the host can plan the
-  conversion
+  conversion; also returned for a result with zero rows
+
+The read transaction sets `DateStyle = 'ISO, MDY'`, `IntervalStyle =
+'postgres'`, `extra_float_digits = 3`, `bytea_output = 'hex'` and `TimeZone =
+'UTC'` with `SET LOCAL`, so the text does not depend on the connection's
+startup script (`lc_monetary` is not pinned: `money[]` keeps the server's
+locale form), and always ends with `ROLLBACK`, so a query that changes a
+setting with `set_config(…, false)` cannot leak it into the pooled connection.
+Behind a transaction pooler (`pooler_mode = "transaction"`) the read runs on a
+one-shot connection and starts with `DEALLOCATE ALL`, like `execute_query`.
 
 With a `session_id`, the first page opens a `BEGIN ISOLATION LEVEL REPEATABLE
 READ READ ONLY` transaction on a pinned connection; subsequent pages reuse
 that connection and its snapshot, so rows are not skipped or repeated when the
 source table changes between pages. Release the snapshot with `release_session`
 (ROLLBACK). Without a `session_id`, the read is one-shot and not a snapshot,
-and returns at most `limit` rows (no byte budget).
+and returns at most `limit` rows (no byte budget). `limit` defaults to 1000
+and is clamped to 1..`MAX_PAGE_SIZE`; a negative or non-integer `limit` is
+rejected with `-32602` instead of falling back to the default.
 
 With a `session_id`, a single response is bounded by a 16 MB byte budget
-(`MAX_RESPONSE_BYTES`): rows are fetched one at a time from the cursor and
-accumulated until adding the next would exceed the budget, at which point
-the over-budget row is rewound (`MOVE BACKWARD`) for the next page and
+(`MAX_RESPONSE_BYTES`): a page is fetched from the cursor in one `FETCH
+FORWARD` and rows are accumulated until adding the next would exceed the
+budget, at which point the over-budget row and the rest are rewound (`MOVE
+BACKWARD`) for the next page and
 `has_more` reports `true`. A single row larger than the budget still goes
 out as its own response — at least one row is always returned. The budget
 keeps a page of large `bytea` values from producing a response larger than
@@ -437,10 +443,15 @@ the same keys (a row missing a column is an error, not a silent NULL). The
 `bind_pg_value`'s `decode_blob_wire_format`, so a PG→PG copy preserves every
 value — `bytea`, full-precision timestamps, `numeric`, etc.
 
-Arrays are decoded losslessly element-by-element (each element uses the same
-full-precision decoder as a scalar column). Ranges and composites of
-temporals still delegate to the display path on the read side (lossy); the
-copy acceptance criteria are scalar and array columns.
+A value that no earlier step of the cascade recognizes (an array with explicit
+lower bounds, a composite, a range, hstore text, …) is bound as text and cast
+to the column's schema-qualified type, `CAST($N AS public.point2d)`, so the
+text `read_rows` returns for it is parsed by the target's own input function.
+A known text column takes its value as is: no shape-based guess (a UUID-shaped
+hash, a JSON-array-shaped string, `POINT(…)`, `ST_…(…)`) applies to it. A
+`bytea` column takes only the `BLOB:` wire format; any other string is an
+error. A `jsonb[]` array may contain JSON objects; each one is written as its
+JSON text.
 
 ## Building from Source
 

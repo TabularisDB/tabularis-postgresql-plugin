@@ -83,6 +83,9 @@ async fn exec_insert(
             allow_default: false,
             hstore_oid,
             char_max_len: column_types.get(&col_name).and_then(|i| i.char_max_len),
+            cast_type: column_types
+                .get(&col_name)
+                .and_then(|i| i.qualified_type.as_deref()),
         };
         let bound = bind_pg_value(val, placeholder_idx, &options)?;
         sql_fragments.push(bound.sql);
@@ -166,6 +169,9 @@ async fn exec_update(
             None
         },
         char_max_len: column_types.get(col_name).and_then(|i| i.char_max_len),
+        cast_type: column_types
+            .get(col_name)
+            .and_then(|i| i.qualified_type.as_deref()),
     };
     let bound = bind_pg_value(new_val, 1, &options)?;
 

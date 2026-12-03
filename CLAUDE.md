@@ -57,9 +57,10 @@ migration, now applied across the repo boundary.
   `ssl_mode`/`ssl_ca`/`ssl_cert`/`ssl_key`).
 - Value binding for INSERT/UPDATE lives in `src/binding.rs` — a strict
   ordered cascade (DEFAULT sentinel, BLOB wire format, enum CAST, boolean,
-  numeric, temporal, UUID shape, PG array literal, TEXT fallback). Order
-  matters; do not reorder without understanding why each earlier step must
-  run first.
+  numeric, temporal, UUID shape, PG array literal, CAST to the column's
+  qualified type, TEXT fallback). Shape-based guesses (raw SQL, WKT, UUID,
+  array literal) never apply to a known text column. Order matters; do not
+  reorder without understanding why each earlier step must run first.
 - Never write to `stdout` outside the JSON-RPC response loop in `main.rs` —
   any stray write corrupts the protocol stream. Use `log`/stderr for
   diagnostics.
