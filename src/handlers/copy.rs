@@ -3,9 +3,11 @@
 //! - `read_rows` — a lossless, optionally-snapshot read. Unlike `execute_query`,
 //!   which formats values for display (truncates `BYTEA` to a 10 KB preview,
 //!   drops fractional seconds and the timezone offset on timestamps),
-//!   `read_rows` extracts full-precision values via
-//!   [`extract::extract_value_lossless`] and returns the PostgreSQL type name +
-//!   OID per column so the host can plan the conversion. With a `session_id`,
+//!   `read_rows` returns every value the way PostgreSQL itself prints it
+//!   (`col::text`), except types whose JSON form is native (bool, integers,
+//!   floats) or that need an encoding (`bytea` → `BLOB:` base64) — see
+//!   [`classify_column`]. It also returns the source type name + OID per
+//!   column so the host can plan the conversion. With a `session_id`,
 //!   the first call opens a `REPEATABLE READ READ ONLY` transaction on a pinned
 //!   connection; subsequent pages reuse that connection and its snapshot, so
 //!   rows are not skipped or repeated when the table changes between pages.
@@ -30,16 +32,22 @@ use crate::extract::extract_value_lossless;
 use crate::handlers::query::{apply_search_path_local, returns_result_set};
 use crate::models::{inner_params, ConnectionParams};
 use crate::session;
-use crate::utils::pagination::build_paginated_query;
+use crate::utils::pagination::{build_paginated_query, trim_statement_end};
 
 use deadpool_postgres::Object as PgClient;
 
-/// Tracks the query each active copy session DECLAREd its cursor for, so a
-/// second `read_rows` call with the same `session_id` but a *different*
-/// query is rejected instead of silently returning the old cursor's rows
-/// (#220 item 5). Cleared on `release_session`.
-fn copy_session_queries() -> &'static Mutex<HashMap<String, String>> {
-    static QUERIES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+/// The query and source column metadata each active copy session DECLAREd its
+/// cursor for, so a second `read_rows` call with the same `session_id` but a
+/// *different* query is rejected instead of silently returning the old
+/// cursor's rows (#220 item 5), and later pages report the same `columns`
+/// without re-preparing. Cleared on `release_session`.
+struct CopySession {
+    query: String,
+    columns: Vec<Value>,
+}
+
+fn copy_session_queries() -> &'static Mutex<HashMap<String, CopySession>> {
+    static QUERIES: OnceLock<Mutex<HashMap<String, CopySession>>> = OnceLock::new();
     QUERIES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -49,30 +57,102 @@ pub fn clear_copy_session_query(session_id: &str) {
     copy_session_queries().lock().unwrap().remove(session_id);
 }
 
-/// Strip a trailing `-- ...` line comment from a query string. The
-/// one-shot path's `build_paginated_query` uses a comment-aware lexer; the
-/// cursor path must too, or a trailing `-- comment` breaks DECLARE (#222).
-/// This handles only a trailing comment on the *last line* — `--` on an
-/// earlier line (e.g. an inline comment before a WHERE clause) is NOT
-/// stripped. The query comes from the host (trusted) and is a single SELECT.
-pub(crate) fn strip_trailing_line_comment(query: &str) -> &str {
-    // Find the start of the last line (after the last newline).
-    let last_line_start = query.rfind('\n').map(|p| p + 1).unwrap_or(0);
-    let last_line = &query[last_line_start..];
+/// Pins the server's text output format for the read, so values don't depend
+/// on the connection's startup script: ISO dates, `postgres` intervals,
+/// shortest-exact floats, hex bytea. `SET LOCAL` — reverted when the read
+/// transaction ends.
+const TEXT_OUTPUT_SETTINGS: &str = "SET LOCAL DateStyle = 'ISO, MDY'; \
+     SET LOCAL IntervalStyle = 'postgres'; \
+     SET LOCAL extra_float_digits = 3";
 
-    // Check if the last line starts with or contains `--` (outside strings).
-    if let Some(pos) = last_line.find("--") {
-        let before_last_line = &query[..last_line_start + pos];
-        // Count unescaped single quotes across the ENTIRE string before the `--`.
-        // Each `''` pair consumes 2 quote chars, so subtract 2× the pair count.
-        let single_quotes =
-            before_last_line.matches('\'').count() - 2 * before_last_line.matches("''").count();
-        if single_quotes.is_multiple_of(2) {
-            // Not inside a string — strip the comment.
-            return before_last_line.trim_end();
-        }
+/// How `read_rows` returns one column of the source query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColumnRead {
+    /// Decode the binary value: its JSON form is a native JSON type (bool,
+    /// integer, float) or needs an encoding the text form doesn't give (bytea
+    /// → `BLOB:` base64), or the text form is the value itself (text, uuid).
+    Native,
+    /// `col::numeric::text` — money as a plain decimal (`"123.45"`), not the
+    /// locale-formatted `$123.45` (#220 item 3).
+    MoneyAsNumeric,
+    /// `col::text` — PostgreSQL's own output function. Everything else: dates
+    /// and times, interval, numeric, json/jsonb, enums, network types, bit,
+    /// arrays, ranges, multiranges and composites (#225). Hand-written
+    /// decoders for these kept diverging from the server's text (#220, #222).
+    Text,
+}
+
+pub(crate) fn classify_column(ty: &Type) -> ColumnRead {
+    match *ty {
+        Type::BOOL
+        | Type::INT2
+        | Type::INT4
+        | Type::INT8
+        | Type::OID
+        | Type::FLOAT4
+        | Type::FLOAT8
+        | Type::BYTEA
+        | Type::TEXT
+        | Type::VARCHAR
+        | Type::BPCHAR
+        | Type::NAME
+        | Type::UUID => ColumnRead::Native,
+        Type::MONEY => ColumnRead::MoneyAsNumeric,
+        _ => ColumnRead::Text,
     }
-    query
+}
+
+/// `query` wrapped so every non-native column comes back as server-produced
+/// text, or `None` when no column needs it (the query then runs unchanged).
+/// The positional alias list (`AS tabularis_q(c1, …)`) makes duplicate or
+/// unnamed source columns (`SELECT 1, 1`) addressable. `query` must already be
+/// trimmed with [`trim_statement_end`]; it sits on its own lines so a
+/// trailing comment can't swallow the closing paren.
+pub(crate) fn text_projection(query: &str, reads: &[ColumnRead]) -> Option<String> {
+    if reads.iter().all(|r| *r == ColumnRead::Native) {
+        return None;
+    }
+    let select: Vec<String> = reads
+        .iter()
+        .enumerate()
+        .map(|(i, r)| match r {
+            ColumnRead::Native => format!("c{}", i + 1),
+            ColumnRead::MoneyAsNumeric => format!("c{}::numeric::text", i + 1),
+            ColumnRead::Text => format!("c{}::text", i + 1),
+        })
+        .collect();
+    let aliases: Vec<String> = (1..=reads.len()).map(|i| format!("c{i}")).collect();
+    Some(format!(
+        "SELECT {} FROM (\n{query}\n) AS tabularis_q({})",
+        select.join(", "),
+        aliases.join(", ")
+    ))
+}
+
+/// Prepare `query` to learn its source columns: the `columns` metadata the
+/// response reports (the source type, not `text`), and how to read each.
+/// Works for a zero-row result, unlike reading metadata off the first row.
+/// The statement is dropped right away; it's prepared inside the read
+/// transaction, so a transaction pooler keeps it on this backend (#160).
+async fn describe_columns(
+    pg_client: &PgClient,
+    query: &str,
+) -> Result<(Vec<Value>, Vec<ColumnRead>), String> {
+    let stmt = pg_client
+        .prepare(query)
+        .await
+        .map_err(|e| format!("read_rows: query failed: {}", client::format_pg_error(&e)))?;
+    let columns = stmt
+        .columns()
+        .iter()
+        .map(|c| json!({ "name": c.name(), "type": c.type_().name(), "oid": c.type_().oid() }))
+        .collect();
+    let reads = stmt
+        .columns()
+        .iter()
+        .map(|c| classify_column(c.type_()))
+        .collect();
+    Ok((columns, reads))
 }
 
 /// `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` — the snapshot the first
@@ -123,21 +203,10 @@ pub async fn read_rows(id: Value, params: &Value) -> Value {
         .and_then(Value::as_u64)
         .unwrap_or(1)
         .max(1);
-    let page_size: u32 = params
-        .get("limit")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        // Floor at 1: `FETCH FORWARD 0` is a no-op that returns 0 rows, and
-        // the cursor `has_more = rows_returned >= page_size` rule would be
-        // permanently `0 >= 0 = true` → infinite empty-page loop. The one-shot
-        // path's `has_more = rows.len() > page_size` happens to terminate at
-        // 0, but `LIMIT 0` is still a nonsensical request; reject it here for
-        // both paths (#214 review finding).
-        // Cap at MAX_PAGE_SIZE: the cursor-path FETCH loop does one round-trip
-        // per row when the byte budget is hit; an unbounded limit drives
-        // millions of round-trips for small-row tables (#215 review finding).
-        .clamp(1, MAX_PAGE_SIZE);
+    let page_size = match parse_page_size(params.get("limit")) {
+        Ok(n) => n,
+        Err(e) => return crate::rpc::error_response(id, -32602, &e),
+    };
     let schema = params
         .get("schema")
         .and_then(Value::as_str)
@@ -161,6 +230,24 @@ pub async fn read_rows(id: Value, params: &Value) -> Value {
         Ok(result) => crate::rpc::ok_response(id, result),
         Err(e) => crate::rpc::error_response(id, -32603, &e),
     }
+}
+
+/// Parse `read_rows`'s `limit`. Absent or `null` → [`DEFAULT_PAGE_SIZE`]. A
+/// negative or non-integer value is an error rather than a silent default
+/// (#225). Otherwise clamped to `1..=MAX_PAGE_SIZE`:
+/// - Floor at 1: `FETCH FORWARD 0` returns 0 rows and the cursor
+///   `has_more = rows_returned >= page_size` rule would loop forever on empty
+///   pages (#214 review finding).
+/// - Cap at `MAX_PAGE_SIZE`: the cursor FETCH loop does one round-trip per row
+///   when the byte budget is hit (#215 review finding).
+pub(crate) fn parse_page_size(limit: Option<&Value>) -> Result<u32, String> {
+    let n = match limit {
+        None | Some(Value::Null) => return Ok(DEFAULT_PAGE_SIZE),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| format!("read_rows: 'limit' must be a non-negative integer, got {v}"))?,
+    };
+    Ok(u32::try_from(n).unwrap_or(u32::MAX).clamp(1, MAX_PAGE_SIZE))
 }
 
 async fn run_read_rows(
@@ -188,11 +275,7 @@ async fn run_read_rows(
     // promise), so it still gets the paginated statement.
     match session_id {
         Some(sid) => run_snapshot(conn_params, query, page, page_size, schema, sid, id).await,
-        None => {
-            let final_query =
-                build_paginated_query(query, page_size, u32::try_from(page).unwrap_or(u32::MAX));
-            run_one_shot(conn_params, &final_query, page, page_size, schema, id).await
-        }
+        None => run_one_shot(conn_params, query, page, page_size, schema, id).await,
     }
 }
 
@@ -206,7 +289,7 @@ async fn run_read_rows(
 /// outside a transaction is a no-op.
 async fn run_one_shot(
     conn_params: &ConnectionParams,
-    final_query: &str,
+    query: &str,
     page: u64,
     page_size: u32,
     schema: Option<String>,
@@ -221,26 +304,36 @@ async fn run_one_shot(
         .await
         .map_err(|e| format!("read_rows: BEGIN failed: {}", client::format_pg_error(&e)))?;
 
-    if let Some(schema) = &schema {
-        if let Err(e) = apply_search_path_local(&pg_client, schema).await {
-            let _ = pg_client.batch_execute("ROLLBACK").await;
-            return Err(e);
+    let result = async {
+        pg_client
+            .batch_execute(TEXT_OUTPUT_SETTINGS)
+            .await
+            .map_err(|e| format!("read_rows: setup failed: {}", client::format_pg_error(&e)))?;
+        if let Some(schema) = &schema {
+            apply_search_path_local(&pg_client, schema).await?;
         }
+        let paged =
+            build_paginated_query(query, page_size, u32::try_from(page).unwrap_or(u32::MAX));
+        let paged = trim_statement_end(&paged);
+        let (columns, reads) = describe_columns(&pg_client, paged).await?;
+        let final_query = text_projection(paged, &reads);
+        fetch_lossless(
+            &pg_client,
+            final_query.as_deref().unwrap_or(paged),
+            columns,
+            page,
+            page_size,
+        )
+        .await
     }
-
-    let result = fetch_lossless(&pg_client, final_query, page, page_size).await;
-    // End the read-only transaction: COMMIT on success, ROLLBACK on failure.
-    // Both end the transaction so the connection returns to the pool clean.
-    // `SET LOCAL` (e.g. search_path) is transaction-scoped and is reverted by
-    // COMMIT/ROLLBACK — no extra cleanup needed. We do NOT run `RESET ALL`
-    // here because it would also wipe the startup script's session-level GUCs
-    // and the `app.tabularis_base_search_path` snapshot GUC that prevents
-    // search_path accumulation (#51). A query that sets a *session-level* GUC
-    // via `set_config(..., false)` would leak, but that is the caller's
-    // responsibility — the host only sends `SELECT` on this path.
-    let _ = pg_client
-        .batch_execute(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
-        .await;
+    .await;
+    // Always ROLLBACK: a read-only transaction has nothing to commit, and
+    // ROLLBACK also reverts any session-level GUC the query set inside it
+    // (`set_config(.., false)`, plain `SET`), which COMMIT would leak to the
+    // next borrower of this pooled connection (#225). GUCs set before BEGIN —
+    // the startup script and `app.tabularis_base_search_path` (#51) — are
+    // untouched, which is why this is not `RESET ALL`.
+    let _ = pg_client.batch_execute("ROLLBACK").await;
     drop(cancel_guard);
     result
 }
@@ -262,14 +355,6 @@ async fn run_one_shot(
 /// A cursor is linear in the table size (one scan, no `OFFSET` re-read) and
 /// gives one stable row order — unlike the `LIMIT/OFFSET` paging the one-shot
 /// path uses (#214 item 4).
-///
-/// Note: an empty source table still reports `columns: []` here. `query_typed`
-/// returns only `Vec<Row>`; a zero-row `FETCH` has no rows to read column
-/// metadata from, so the cursor path does NOT fix the empty-page column gap
-/// (despite `DECLARE` exposing a `RowDescription` at the protocol level —
-/// tokio-postgres does not surface it on a zero-row `query_typed`). The host
-/// falls back to `get_columns` (which now carries `type`/`oid` too) for an
-/// empty source, as it does for the one-shot path.
 async fn run_snapshot(
     conn_params: &ConnectionParams,
     query: &str,
@@ -324,7 +409,7 @@ async fn run_snapshot(
             .lock()
             .unwrap()
             .get(&session_id)
-            .is_some_and(|stored| stored != query);
+            .is_some_and(|stored| stored.query != query);
         if mismatch {
             drop(cancel_guard);
             cleanup_on_error(&pg_client, true).await;
@@ -338,8 +423,56 @@ async fn run_snapshot(
     // `schema` (SET LOCAL search_path) must run before DECLARE so the query
     // resolves names under it. Skip on later pages — already in effect.
     if needs_declare {
-        if let Some(schema) = &schema {
-            if let Err(e) = apply_search_path_local(&pg_client, schema).await {
+        let declared = async {
+            pg_client
+                .batch_execute(TEXT_OUTPUT_SETTINGS)
+                .await
+                .map_err(|e| format!("read_rows: setup failed: {}", client::format_pg_error(&e)))?;
+            if let Some(schema) = &schema {
+                apply_search_path_local(&pg_client, schema).await?;
+            }
+            // The lexer-based trim drops trailing comments, `;` and whitespace
+            // (#214, #220 item 7, #222, #225: `select 1 -- c\n`). `describe_columns`
+            // prepares it via the extended protocol, so a multi-statement `query`
+            // is rejected here the same way the one-shot path rejects it.
+            let trimmed = trim_statement_end(query);
+            let (columns, reads) = describe_columns(&pg_client, trimmed).await?;
+            let cursor_query = text_projection(trimmed, &reads);
+            let cursor_query = cursor_query.as_deref().unwrap_or(trimmed);
+            // `SCROLL` (not `NO SCROLL`): the byte-budget row loop may `MOVE
+            // BACKWARD` to rewind rows it fetched but didn't return (budget hit),
+            // which requires a scrollable cursor. Verified cheap: a SCROLL cursor
+            // on a 200K-row table with ORDER BY streams in ~40 ms (does not
+            // materialize), and MOVE BACKWARD 500 is 0.2 ms. The query sits in
+            // parentheses on its own lines so a trailing clause (e.g. `ORDER BY`)
+            // binds to the subquery and a comment can't swallow the `)`.
+            let declare = format!(
+                "DECLARE {} SCROLL CURSOR FOR (\n{cursor_query}\n)",
+                cursor_name(&session_id)
+            );
+            pg_client.query_typed(&declare, &[]).await.map_err(|e| {
+                format!(
+                    "read_rows: DECLARE cursor failed: {}",
+                    client::format_pg_error(&e)
+                )
+            })?;
+            Ok::<_, String>(columns)
+        }
+        .await;
+        match declared {
+            // Record the query for this session so a later `read_rows` with a
+            // different query is rejected instead of silently returning the old
+            // cursor's rows (#220 item 5).
+            Ok(columns) => {
+                copy_session_queries().lock().unwrap().insert(
+                    session_id.clone(),
+                    CopySession {
+                        query: query.to_string(),
+                        columns,
+                    },
+                );
+            }
+            Err(e) => {
                 // Drop the cancel guard BEFORE cleanup so a re-sent cancel
                 // can't interrupt the ROLLBACK itself (the guard's registered
                 // action would fire pg_cancel_backend at this connection).
@@ -348,48 +481,16 @@ async fn run_snapshot(
                 return Err(e);
             }
         }
-        let cursor = cursor_name(&session_id);
-        // Trim a trailing ';' (and any whitespace before/after it) so
-        // `DECLARE ... FOR (query;)` doesn't produce a dangling-`)` syntax
-        // error. `build_paginated_query` does this for the one-shot path; the
-        // cursor path must too (#214 review finding, #220 item 7: trim
-        // whitespace before the `;` so `"; "` and `"; -- comment"` don't
-        // leave a stray token that breaks the DECLARE).
-        let trimmed_query = strip_trailing_line_comment(query)
-            .trim_end()
-            .trim_end_matches(';')
-            .trim_end();
-        // Record the query for this session so a later `read_rows` with a
-        // different query is rejected instead of silently returning the old
-        // cursor's rows (#220 item 5).
-        copy_session_queries()
-            .lock()
-            .unwrap()
-            .insert(session_id.clone(), query.to_string());
-        // `SCROLL` (not `NO SCROLL`): the byte-budget row loop may `MOVE
-        // BACKWARD` to rewind rows it fetched but didn't return (budget hit),
-        // which requires a scrollable cursor. Verified cheap: a SCROLL cursor
-        // on a 200K-row table with ORDER BY streams in ~40 ms (does not
-        // materialize), and MOVE BACKWARD 500 is 0.2 ms. The query is wrapped
-        // in parentheses so a trailing clause (e.g. `ORDER BY`) binds to the
-        // subquery, not the cursor declaration. Sent via `query_typed` (the
-        // extended protocol), NOT `batch_execute` (the simple query protocol),
-        // so a multi-statement `query` fails the same way the one-shot path
-        // rejects it ("cannot insert multiple commands into a prepared
-        // statement") — restoring the single-statement invariant (#214, #215).
-        let declare = format!("DECLARE {cursor} SCROLL CURSOR FOR ({trimmed_query})");
-        if let Err(e) = pg_client.query_typed(&declare, &[]).await {
-            drop(cancel_guard);
-            cleanup_on_error(&pg_client, true).await;
-            return Err(format!(
-                "read_rows: DECLARE cursor failed: {}",
-                client::format_pg_error(&e)
-            ));
-        }
     }
 
+    let columns = copy_session_queries()
+        .lock()
+        .unwrap()
+        .get(&session_id)
+        .map(|s| s.columns.clone())
+        .unwrap_or_default();
     let cursor = cursor_name(&session_id);
-    match fetch_cursor(&pg_client, &cursor, page, page_size).await {
+    match fetch_cursor(&pg_client, &cursor, columns, page, page_size).await {
         Ok(result) => {
             drop(cancel_guard);
             slot.pin(pg_client);
@@ -455,11 +556,12 @@ fn cursor_name(session_id: &str) -> String {
 /// count) so the host does not treat a short page as the end — it loops on
 /// `has_more` only.
 ///
-/// An empty source reports `columns: []` (no rows to read metadata from).
-/// The host falls back to `get_columns` for column metadata on an empty source.
+/// `columns` is the source metadata from [`describe_columns`], so an empty
+/// page still reports it.
 async fn fetch_cursor(
     pg_client: &PgClient,
     cursor: &str,
+    columns: Vec<Value>,
     page: u64,
     page_size: u32,
 ) -> Result<Value, String> {
@@ -470,25 +572,6 @@ async fn fetch_cursor(
         .query_typed(&fetch, &[])
         .await
         .map_err(|e| format!("read_rows: FETCH failed: {}", client::format_pg_error(&e)))?;
-
-    // Column metadata from the first row when rows exist; an empty FETCH has
-    // no rows to read columns from, so `columns` is `[]` and the host falls
-    // back to `get_columns`.
-    let columns: Vec<Value> = if rows.is_empty() {
-        Vec::new()
-    } else {
-        rows[0]
-            .columns()
-            .iter()
-            .map(|c| {
-                json!({
-                    "name": c.name(),
-                    "type": c.type_().name(),
-                    "oid": c.type_().oid(),
-                })
-            })
-            .collect()
-    };
 
     let mut result_rows: Vec<Value> = Vec::new();
     let mut accumulated_bytes: usize = 0;
@@ -579,18 +662,14 @@ async fn cleanup_on_error(pg_client: &PgClient, txn_is_open: bool) {
     }
 }
 
-/// Run the paginated query on `pg_client` and extract lossless rows + column
-/// type metadata. The `+1` row probe (page_size + 1, set by
-/// `build_paginated_query`) determines `has_more`.
-///
-/// Column metadata is harvested from the first row when rows exist; an empty
-/// result set reports `columns: []` (there is no prepared-statement handle to
-/// introspect with `query_typed`'s unnamed protocol). The host reads table
-/// schema separately via `get_columns` when it needs column metadata for an
-/// empty source.
+/// Run the paginated query on `pg_client` and extract lossless rows. The
+/// `+1` row probe (page_size + 1, set by `build_paginated_query`) determines
+/// `has_more`. `columns` is the source metadata from [`describe_columns`], so
+/// an empty result still reports it.
 async fn fetch_lossless(
     pg_client: &PgClient,
     final_query: &str,
+    columns: Vec<Value>,
     page: u64,
     page_size: u32,
 ) -> Result<Value, String> {
@@ -598,24 +677,6 @@ async fn fetch_lossless(
         .query_typed(final_query, &[])
         .await
         .map_err(|e| format!("read_rows: query failed: {}", client::format_pg_error(&e)))?;
-
-    // Column metadata from the first row (or an empty array if no rows — see
-    // the doc comment above for the empty-result limitation).
-    let columns: Vec<Value> = if rows.is_empty() {
-        Vec::new()
-    } else {
-        rows[0]
-            .columns()
-            .iter()
-            .map(|c| {
-                json!({
-                    "name": c.name(),
-                    "type": c.type_().name(),
-                    "oid": c.type_().oid(),
-                })
-            })
-            .collect()
-    };
 
     let has_more = rows.len() > page_size as usize;
     let result_rows: Vec<Value> = rows
@@ -921,6 +982,10 @@ async fn build_and_execute_chunks(
                     allow_default: false,
                     hstore_oid,
                     char_max_len,
+                    cast_type: types
+                        .column_types
+                        .get(col)
+                        .and_then(|i| i.qualified_type.as_deref()),
                 };
                 let bound = bind_pg_value(val, placeholder_idx, &options)?;
                 fragments.push(bound.sql);

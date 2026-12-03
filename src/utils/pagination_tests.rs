@@ -1,7 +1,9 @@
 //! Unit tests for `pagination.rs`. Sibling test file per repo convention
 //! (`.rules/rust.md` #4/#5) — loaded via `#[cfg(test)] mod pagination_tests;`.
 
-use crate::utils::pagination::{build_paginated_query, can_page_cte, limit_offset};
+use crate::utils::pagination::{
+    build_paginated_query, can_page_cte, limit_offset, trim_statement_end,
+};
 
 #[test]
 fn cte_pagination_distinguishes_into_labels_from_select_into() {
@@ -475,4 +477,50 @@ fn a_run_of_dollar_signs_inside_a_name_never_opens_a_dollar_quote() {
     // `a$$$` is one name; the comment after it is real.
     let sql = build_paginated_query("SELECT a$$$ -- x", 10, 1);
     assert_eq!(sql, "SELECT a$$$ LIMIT 11 OFFSET 0 -- x");
+}
+
+// --- trim_statement_end (#222, #225) ---
+
+#[test]
+fn trim_statement_end_drops_trailing_comments_semicolons_and_whitespace() {
+    for (sql, want) in [
+        ("select 1", "select 1"),
+        ("select 1 -- c", "select 1"),
+        // #225: a pasted statement ends with a newline after the comment.
+        ("select 1 -- c\n", "select 1"),
+        ("select 1;\n-- trailing\n", "select 1"),
+        ("select 1; -- c", "select 1"),
+        ("select 1 /* c */ ;  ", "select 1"),
+        ("select 1 -- a\n/* b */ -- c\r\n", "select 1"),
+        // A comment before the end is kept: only the tail is trimmed.
+        (
+            "select 1 -- first\nfrom t -- last",
+            "select 1 -- first\nfrom t",
+        ),
+    ] {
+        assert_eq!(trim_statement_end(sql), want, "{sql:?}");
+    }
+}
+
+#[test]
+fn trim_statement_end_leaves_dashes_inside_literals_alone() {
+    for sql in [
+        "select 'a--b'",
+        "select 'it''s -- here'",
+        "select E'\\'--'",
+        "select $$ -- $$",
+        "select $t$ ; -- $t$",
+        r#"select 1 as "a--b""#,
+    ] {
+        assert_eq!(trim_statement_end(sql), sql, "{sql:?}");
+    }
+    assert_eq!(
+        trim_statement_end("select 'it''s' -- c\n"),
+        "select 'it''s'"
+    );
+}
+
+#[test]
+fn trim_statement_end_of_only_comments_is_empty() {
+    assert_eq!(trim_statement_end("-- nothing\n;"), "");
 }

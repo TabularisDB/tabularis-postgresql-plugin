@@ -264,6 +264,11 @@ pub async fn query_typed(
 pub struct ColumnTypeInfo {
     pub type_name: String,
     pub char_max_len: Option<i64>,
+    /// Schema-qualified, quoted type name without a typmod (e.g.
+    /// `pg_catalog._int4`, `public.point2d`), from `format('%I.%I')` so it is
+    /// safe to splice into `CAST($N AS …)`. Binding's last resort for a type
+    /// with no text→type assignment cast (#225).
+    pub qualified_type: Option<String>,
 }
 
 /// Fetch data types for every column in a table as a name -> type map.
@@ -284,7 +289,8 @@ pub async fn get_column_types_map(
                 WHEN data_type = 'ARRAY' THEN udt_name
                 ELSE data_type
             END AS resolved_type,
-            character_maximum_length
+            character_maximum_length,
+            format('%I.%I', udt_schema, udt_name) AS qualified_type
         FROM information_schema.columns
         WHERE table_schema = $1 AND table_name = $2
     "#;
@@ -299,11 +305,13 @@ pub async fn get_column_types_map(
                 .ok()
                 .flatten()
                 .map(|v| v as i64);
+            let qualified_type: Option<String> = r.try_get("qualified_type").ok();
             Some((
                 name,
                 ColumnTypeInfo {
                     type_name: ty,
                     char_max_len,
+                    qualified_type,
                 },
             ))
         })

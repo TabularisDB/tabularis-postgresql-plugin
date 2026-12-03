@@ -54,6 +54,12 @@ pub struct BindOptions<'a> {
     /// `varbit` and the value needs an explicit cast (#222). `None` when the
     /// column isn't a fixed-length bit type or the length wasn't discovered.
     pub char_max_len: Option<i64>,
+    /// Schema-qualified, already-quoted type of the target column (see
+    /// `client::ColumnTypeInfo::qualified_type`). When a string value reaches
+    /// the end of the cascade for a column whose type takes no text assignment
+    /// (a composite, `jsonb[]`, a domain over one), it is bound as
+    /// `CAST($N AS <cast_type>)` so the type's input function parses it (#225).
+    pub cast_type: Option<&'a str>,
 }
 
 const USE_DEFAULT_SENTINEL: &str = "__USE_DEFAULT__";
@@ -476,11 +482,43 @@ fn bind_pg_string(
         }
     }
 
-    // 12. Final fallback: plain TEXT
+    // 12. A column whose type isn't text-like: let its input function parse
+    // the value. This is the text `read_rows` returns for composites, arrays,
+    // ranges and other types the steps above don't name (#225). Binding a
+    // TEXT parameter would fail for them anyway (no assignment cast), so this
+    // only changes values that used to error. No typmod: assignment to the
+    // column still enforces length/precision.
+    if let Some(cast_type) = options.cast_type {
+        if !is_text_like(base_type) {
+            return Ok(BoundValue {
+                sql: format!("CAST(${placeholder_idx} AS {cast_type})"),
+                param: Some((Box::new(s.to_string()), Type::TEXT)),
+            });
+        }
+    }
+
+    // 13. Final fallback: plain TEXT
     Ok(BoundValue {
         sql: format!("${}", placeholder_idx),
         param: Some((Box::new(s.to_string()), Type::TEXT)),
     })
+}
+
+/// Text-family target types, which take a plain TEXT parameter as is.
+fn is_text_like(base_type: Option<&str>) -> bool {
+    matches!(
+        base_type,
+        None | Some(
+            "TEXT"
+                | "CHARACTER VARYING"
+                | "VARCHAR"
+                | "CHARACTER"
+                | "CHAR"
+                | "BPCHAR"
+                | "NAME"
+                | "CITEXT"
+        )
+    )
 }
 
 /// Bind a value into an enum column via `CAST($N AS <qualified_enum>)`.
@@ -613,7 +651,9 @@ fn json_array_to_pg_literal(arr: &[Value]) -> Result<String, String> {
             }
             Value::Null => "NULL".to_string(),
             Value::Array(nested) => json_array_to_pg_literal(nested)?,
-            Value::Object(_) => return Err("Unsupported array element type".to_string()),
+            // A JSON object element (a `jsonb[]` value given as objects): its
+            // JSON text, for the `CAST(… AS jsonb[])` around the array (#225).
+            Value::Object(_) => format!("'{}'", elem.to_string().replace('\'', "''")),
         };
         parts.push(part);
     }
@@ -711,7 +751,7 @@ fn bind_pg_numeric_string(
         // the round-trip (a `numeric(40,36)` value would lose precision with
         // no error). Always-TEXT+CAST avoids that: PostgreSQL's own `numeric`
         // parser preserves the full precision, and `NaN`/`Infinity` are
-        // accepted exactly as `read_rows`' `PgNumeric` emits them (#214 item 1
+        // accepted exactly as `read_rows` emits them (`numeric::text`) (#214 item 1
         // + review finding). Mirrors the UUID-shape fallback's TEXT+CAST
         // pattern below. A non-numeric string is still rejected client-side by
         // `looks_like_numeric_literal` so the PK path keeps its early rejection.

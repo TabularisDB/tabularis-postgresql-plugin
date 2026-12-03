@@ -3,8 +3,11 @@
 //! exercise the request-validation surface that does NOT need a connection:
 //! an empty/missing `query` returns a clear error before any DB call.
 
-use crate::handlers::copy::{insert_records, read_rows, strip_trailing_line_comment};
+use crate::handlers::copy::{
+    classify_column, insert_records, parse_page_size, read_rows, text_projection, ColumnRead,
+};
 use serde_json::{json, Value};
+use tokio_postgres::types::Type;
 
 #[tokio::test]
 async fn read_rows_rejects_a_missing_query() {
@@ -181,63 +184,98 @@ async fn read_rows_rejects_a_non_result_set_query_on_the_session_path() {
     );
 }
 
-// --- strip_trailing_line_comment (#222) ---
+// --- parse_page_size (#225: a negative limit is an error, not 1000) ---
 
 #[test]
-fn strip_removes_a_trailing_comment() {
+fn limit_absent_or_null_is_the_default() {
+    assert_eq!(parse_page_size(None), Ok(1000));
+    assert_eq!(parse_page_size(Some(&json!(null))), Ok(1000));
+}
+
+#[test]
+fn limit_zero_clamps_to_one_and_huge_clamps_to_max() {
+    assert_eq!(parse_page_size(Some(&json!(0))), Ok(1));
+    assert_eq!(parse_page_size(Some(&json!(250))), Ok(250));
+    assert_eq!(parse_page_size(Some(&json!(u64::MAX))), Ok(100_000));
+}
+
+#[test]
+fn limit_negative_fractional_or_string_is_an_error() {
+    for bad in [json!(-1), json!(1.5), json!("10")] {
+        let err = parse_page_size(Some(&bad)).unwrap_err();
+        assert!(err.contains("'limit'"), "{bad}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn read_rows_rejects_a_negative_limit_before_connecting() {
+    let params = json!({"query": "SELECT 1", "limit": -1, "host": "127.0.0.1", "port": 1});
+    let resp: Value = read_rows(json!(1), &params).await;
+    assert_eq!(resp["error"]["code"], -32602, "{resp}");
+}
+
+// --- classify_column / text_projection (#225) ---
+
+#[test]
+fn native_columns_are_the_json_native_and_encoded_types() {
+    for ty in [
+        Type::BOOL,
+        Type::INT2,
+        Type::INT4,
+        Type::INT8,
+        Type::OID,
+        Type::FLOAT4,
+        Type::FLOAT8,
+        Type::BYTEA,
+        Type::TEXT,
+        Type::VARCHAR,
+        Type::BPCHAR,
+        Type::NAME,
+        Type::UUID,
+    ] {
+        assert_eq!(classify_column(&ty), ColumnRead::Native, "{ty}");
+    }
+    assert_eq!(classify_column(&Type::MONEY), ColumnRead::MoneyAsNumeric);
+    for ty in [
+        Type::NUMERIC,
+        Type::DATE,
+        Type::TIMESTAMPTZ,
+        Type::INTERVAL,
+        Type::JSONB,
+        Type::INT4_ARRAY,
+        Type::TSTZ_RANGE,
+        Type::BIT,
+        Type::INET,
+        Type::RECORD,
+    ] {
+        assert_eq!(classify_column(&ty), ColumnRead::Text, "{ty}");
+    }
+}
+
+#[test]
+fn an_all_native_query_runs_unchanged() {
     assert_eq!(
-        strip_trailing_line_comment("SELECT 1 -- get count"),
-        "SELECT 1"
+        text_projection("SELECT 1", &[ColumnRead::Native, ColumnRead::Native]),
+        None
     );
 }
 
 #[test]
-fn strip_preserves_a_query_with_no_comment() {
+fn projection_casts_by_position_and_keeps_the_query_on_its_own_lines() {
+    let sql = text_projection(
+        "SELECT 1, 1, now(), 1::money",
+        &[
+            ColumnRead::Native,
+            ColumnRead::Native,
+            ColumnRead::Text,
+            ColumnRead::MoneyAsNumeric,
+        ],
+    )
+    .unwrap();
     assert_eq!(
-        strip_trailing_line_comment("SELECT 1, 2, 3"),
-        "SELECT 1, 2, 3"
+        sql,
+        "SELECT c1, c2, c3::text, c4::numeric::text FROM (\n\
+         SELECT 1, 1, now(), 1::money\n\
+         ) AS tabularis_q(c1, c2, c3, c4)"
     );
-}
-
-#[test]
-fn strip_only_strips_the_last_line() {
-    // `--` on an earlier line (an inline comment before a WHERE clause) is
-    // NOT stripped — only a trailing comment on the last line is.
-    let q = "SELECT 1 -- first\nFROM t -- last";
-    assert_eq!(strip_trailing_line_comment(q), "SELECT 1 -- first\nFROM t");
-}
-
-#[test]
-fn strip_handles_doubled_single_quotes() {
-    // `WHERE name = 'it''s here' -- c`: the `''` is an escaped quote inside
-    // the string, so the `--` is outside the string and should be stripped.
-    assert_eq!(
-        strip_trailing_line_comment("SELECT * FROM t WHERE name = 'it''s here' -- c"),
-        "SELECT * FROM t WHERE name = 'it''s here'"
-    );
-}
-
-#[test]
-fn strip_does_not_strip_dashdash_inside_a_string() {
-    // `--` inside a string literal on the last line is not a comment.
-    assert_eq!(
-        strip_trailing_line_comment("SELECT 'a--b'"),
-        "SELECT 'a--b'"
-    );
-}
-
-#[test]
-fn strip_handles_doubled_quotes_before_dashdash_in_string() {
-    // `SELECT 'a''b--c'`: the `--` is inside the string (after an escaped
-    // quote), so it must NOT be stripped.
-    assert_eq!(
-        strip_trailing_line_comment("SELECT 'a''b--c'"),
-        "SELECT 'a''b--c'"
-    );
-}
-
-#[test]
-fn strip_preserves_trailing_semicolon_after_comment() {
-    // A trailing comment after a semicolon is stripped, leaving the semicolon.
-    assert_eq!(strip_trailing_line_comment("SELECT 1; -- c"), "SELECT 1;");
 }

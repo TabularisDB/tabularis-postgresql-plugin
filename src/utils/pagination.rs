@@ -194,6 +194,26 @@ fn lex(sql: &str) -> (Vec<Tok>, bool) {
     (toks, reliable)
 }
 
+/// `sql` without its trailing comments, `;`s and whitespace, so it can be
+/// embedded in `DECLARE … FOR (…)` or a subquery (#222, #225). Uses the same
+/// lexer as pagination, so `--` inside a string, `E''` escapes and
+/// dollar-quoted bodies are not mistaken for a comment. If nothing but comments
+/// and `;` is left, returns the empty string.
+pub(crate) fn trim_statement_end(sql: &str) -> &str {
+    let (toks, _) = lex(sql);
+    let end = toks
+        .iter()
+        .rev()
+        .find(|t| {
+            !matches!(
+                t.kind,
+                Kind::LineComment | Kind::BlockComment | Kind::Semicolon
+            )
+        })
+        .map_or(0, |t| t.end);
+    &sql[..end]
+}
+
 /// Page a WITH statement only when each CTE body and the final command are queries.
 pub(crate) fn can_page_cte(sql: &str) -> bool {
     let (tokens, reliable) = lex(sql);
