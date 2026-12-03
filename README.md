@@ -555,7 +555,10 @@ CI posts a comment on the PR suggesting the next tag/version based on the
 title's type and the `prerelease:*` label — informational only, nothing is
 tagged or released automatically (yet). The suggestion updates (and marks
 the previous suggestion as outdated) only when the underlying
-classification actually changes, not on every edit to the title text.
+classification actually changes, not on every edit to the title text. The
+suggestion is computed on `pull_request` and the comment is posted by a
+separate `workflow_run` workflow, so it also works on fork PRs without
+`pull_request_target`, which GitHub blocks by default on public repositories.
 
 ### Tech Stack
 
