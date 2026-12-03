@@ -1469,6 +1469,63 @@ async fn read_rows_session_cursor_full_batch_budget_cut_no_dupes() {
 /// NOTHING`: rows that conflict with an existing PK are skipped (not errored),
 /// and the response reports `affected_rows` (inserted) and `skipped` (#214
 /// item 3). A `fail`-mode insert into the same conflicting state errors.
+/// A JSON-array-shaped string copied into a text-family column is stored as
+/// is, not rewritten to the array literal `{1,2,3}` (#225 retest).
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn insert_records_keeps_json_array_shaped_text_in_text_columns() {
+    use crate::client;
+    use crate::handlers::copy::insert_records;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let params = live_params(&correct_password())
+        .expect("PG_PLUGIN_TEST_HOST not set — set PG_PLUGIN_TEST_HOST=127.0.0.1 (and optionally PG_PLUGIN_TEST_PORT/USER/DB) to run live tests");
+
+    let table = format!("plugin_test_225_arrtext_{}", uuid::Uuid::new_v4().simple());
+    client::execute_typed(
+        &params,
+        &format!(
+            "CREATE TABLE {table} (id int primary key, t text, v varchar(20), c char(9), a int[])"
+        ),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let values = ["[1,2,3]", "[]", r#"["a","b"]"#, "[1, 2]"];
+    let rows: Vec<_> = values
+        .iter()
+        .enumerate()
+        .map(|(i, s)| json!({"id": i, "t": s, "v": s, "c": s, "a": "[1,2,3]"}))
+        .collect();
+    let mut req = json!({
+        "driver": "postgresql",
+        "host": params.host, "port": params.port,
+        "database": params.database, "username": params.username, "password": params.password,
+    });
+    req["table"] = json!(table.clone());
+    req["rows"] = json!(rows);
+    let resp = insert_records(json!(1), &req).await;
+    assert!(resp.get("error").is_none(), "{resp}");
+
+    let got = client::query_rows(
+        &params,
+        &format!("SELECT t, v, rtrim(c), a::text FROM {table} ORDER BY id"),
+        &[],
+    )
+    .await
+    .unwrap();
+    for (row, s) in got.iter().zip(values) {
+        for col in 0..3 {
+            assert_eq!(row.get::<_, String>(col), s, "column {col}");
+        }
+        // An array column still takes the JSON array form.
+        assert_eq!(row.get::<_, String>(3), "{1,2,3}");
+    }
+    let _ = client::execute_typed(&params, &format!("DROP TABLE {table}"), &[]).await;
+}
+
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
 async fn insert_records_on_conflict_skip_reports_inserted_and_skipped() {

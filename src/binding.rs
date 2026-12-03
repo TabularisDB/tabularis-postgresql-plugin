@@ -470,9 +470,12 @@ fn bind_pg_string(
         });
     }
 
-    // 11. PG array literal (JSON array embedded in a string, e.g. "[1,2,3]")
+    // 11. PG array literal (JSON array embedded in a string, e.g. "[1,2,3]").
+    // Not for a known text column: there `[1,2,3]` is the value itself, and
+    // the literal would store it as `{1,2,3}`.
     let trimmed = s.trim();
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+    let text_column = base_type.is_some() && is_text_like(base_type);
+    if !text_column && trimmed.starts_with('[') && trimmed.ends_with(']') {
         if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
             let literal = json_array_to_pg_literal(&arr)?;
             return Ok(BoundValue {

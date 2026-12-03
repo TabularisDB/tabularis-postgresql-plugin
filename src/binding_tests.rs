@@ -1372,6 +1372,26 @@ mod cast_type_fallback_tests {
     }
 
     #[test]
+    fn json_array_shaped_text_into_a_text_column_is_stored_as_is() {
+        // A text cell holding `[1,2,3]` must not be rewritten to the array
+        // literal `{1,2,3}` on its way into a text column (#225 retest).
+        for ty in ["text", "character varying", "character", "citext"] {
+            for s in ["[1,2,3]", "[]", r#"["a","b"]"#, "[1, 2]"] {
+                let bound = bind_pg_value(json!(s), 1, &opts(ty, "pg_catalog.text")).unwrap();
+                assert_eq!(bound.sql, "$1", "{ty} {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn json_array_shaped_text_still_becomes_an_array_for_array_or_unknown_columns() {
+        let bound = bind_pg_value(json!("[1,2,3]"), 1, &opts("_int4", "pg_catalog._int4")).unwrap();
+        assert_eq!(bound.sql, "ARRAY[1, 2, 3]");
+        let bound = bind_pg_value(json!("[1,2,3]"), 1, &BindOptions::default()).unwrap();
+        assert_eq!(bound.sql, "ARRAY[1, 2, 3]");
+    }
+
+    #[test]
     fn earlier_cascade_steps_win_over_the_fallback() {
         // A typed step that already handles the column type is unchanged.
         let bound = bind_pg_value(json!("10.0.0.1"), 1, &opts("inet", "pg_catalog.inet")).unwrap();
