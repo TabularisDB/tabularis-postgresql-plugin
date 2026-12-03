@@ -164,7 +164,7 @@ async fn fetch_table_columns(
             c.numeric_scale,
             c.datetime_precision,
             d.description::text AS comment,
-            a.attgenerated <> '' OR a.attidentity IN ('a', 'd') AS is_generated,
+            a.attgenerated <> '' OR a.attidentity = 'a' AS is_generated,
             format_type(a.atttypid, a.atttypmod) AS full_type,
             (SELECT string_agg('''' || replace(e.enumlabel, '''', '''''') || '''', ',' ORDER BY e.enumsortorder)
              FROM pg_enum e
@@ -238,7 +238,7 @@ async fn fetch_materialized_view_columns(
             NULL::integer AS numeric_scale,
             NULL::integer AS datetime_precision,
             d.description::text AS comment,
-            a.attgenerated <> '' OR a.attidentity IN ('a', 'd') AS is_generated,
+            a.attgenerated <> '' OR a.attidentity = 'a' AS is_generated,
             format_type(a.atttypid, a.atttypmod) AS full_type,
             NULL::text AS enum_values,
             false AS is_pk
@@ -769,7 +769,7 @@ pub async fn get_view_columns(id: Value, params: &Value) -> Value {
              JOIN pg_type t ON t.oid = e.enumtypid
              JOIN pg_namespace tn ON tn.oid = t.typnamespace
              WHERE t.typname = c.udt_name AND tn.nspname = c.udt_schema) AS enum_values,
-            COALESCE(a.attgenerated <> '' OR a.attidentity IN ('a', 'd'), false) AS is_generated,
+            COALESCE(a.attgenerated <> '' OR a.attidentity = 'a', false) AS is_generated,
             CASE WHEN a.atttypid IS NOT NULL THEN format_type(a.atttypid, a.atttypmod) END AS full_type,
             EXISTS (
                 SELECT 1
@@ -1401,7 +1401,7 @@ async fn fetch_all_columns(
             c.numeric_scale,
             c.datetime_precision,
             d.description::text AS comment,
-            a.attgenerated <> '' OR a.attidentity IN ('a', 'd') AS is_generated,
+            a.attgenerated <> '' OR a.attidentity = 'a' AS is_generated,
             format_type(a.atttypid, a.atttypmod) AS full_type,
             (SELECT string_agg('''' || replace(e.enumlabel, '''', '''''') || '''', ',' ORDER BY e.enumsortorder)
              FROM pg_enum e
