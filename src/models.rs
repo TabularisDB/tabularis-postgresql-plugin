@@ -3,7 +3,7 @@
 //! Mirrors the `ConnectionParams` struct the host sends. Fields are optional
 //! since different database types leave different fields blank.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone)]
@@ -158,6 +158,44 @@ pub struct RoutineCallArg {
     pub value: Option<String>,
     #[serde(default)]
     pub is_raw: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Mirrors `crate::models::DbUserInfo` on the host.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DbUserInfo {
+    pub user: String,
+    pub host: String,
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_login: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_superuser: Option<bool>,
+}
+
+/// Mirrors `crate::models::DbPrivilegeCatalog` on the host.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct DbPrivilegeCatalog {
+    pub database: Vec<String>,
+    pub global: Vec<String>,
+    pub table: Vec<String>,
+    #[serde(default)]
+    pub schema: Vec<String>,
+    #[serde(default = "default_true")]
+    pub supports_host: bool,
+}
+
+/// Mirrors `crate::models::DbUserGrantSet` on the host.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DbUserGrantSet {
+    pub database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    pub table: Option<String>,
+    pub privileges: Vec<String>,
 }
 
 #[cfg(test)]
