@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.0-rc.17] - 2026-12-08
+
+### Security
+
+- Update serde_json to 1.0.157 to fix three JSON deserialization advisories.
+
 ## [1.0.0-rc.16] — 2026-12-03
 
 ### Added
