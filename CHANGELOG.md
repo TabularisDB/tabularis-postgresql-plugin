@@ -1,10 +1,40 @@
 # Changelog
 
-## [1.0.0-rc.17] - 2026-12-08
+## [1.0.0-rc.17] — 2026-12-11
+
+### Fixed
+
+- TLS connections to a server that only accepts the post-quantum
+  `X25519MLKEM768` key exchange, such as an AWS RDS instance configured to
+  enforce it, failed in every `ssl_mode` with `error performing TLS handshake`
+  (#237, #238). The plugin now uses rustls's aws-lc-rs crypto provider instead
+  of ring, which has no post-quantum key exchange. TLS 1.3 connections offer
+  `X25519MLKEM768` first and fall back to classical key exchange for servers
+  that do not support it. The release binary is about 40% larger.
+
+### Changed
+
+- A connection with no database name, in the `database` field or the
+  connection string, now connects to the database named after the user, as
+  libpq does. It previously failed with `configuration property "dbname" not
+  found` (deadpool-postgres 0.15, #236). An empty database name is still
+  rejected.
 
 ### Security
 
-- Update serde_json to 1.0.157 to fix three JSON deserialization advisories.
+- Update serde_json to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659 (#230, #231, #232).
+
+### Dependencies
+
+- rustls 0.23.46 → 0.23.48 (#238), deadpool-postgres 0.14.2 → 0.15.0 (#236),
+  sha2 0.11.1 → 0.11.3 (#234).
+
+### Tests
+
+- Regression coverage for #237 (#239): a unit test that the installed crypto
+  provider offers `X25519MLKEM768`, and a live test against a PostgreSQL 18
+  server that only accepts it (`ro-pq-tls` in `tests/podman/env.sh`).
 
 ## [1.0.0-rc.16] — 2026-12-03
 
