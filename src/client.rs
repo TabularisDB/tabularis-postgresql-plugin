@@ -1223,7 +1223,7 @@ fn resolve_ssl_mode(ssl_mode: Option<&str>) -> Option<SslMode> {
 
 /// Install the process-wide default `CryptoProvider` exactly once, before
 /// any code path builds a `rustls::ClientConfig`. In rustls 0.23, enabling
-/// the `ring` feature does NOT auto-install a default provider — the first
+/// the `aws_lc_rs` feature does NOT auto-install a default provider — the first
 /// call to `ClientConfig::builder()` (or `WebPkiServerVerifier::builder()`,
 /// or `with_platform_verifier()`) panics with "no process-level
 /// CryptoProvider available" unless something installed one first.
@@ -1241,7 +1241,7 @@ fn ensure_rustls_crypto_provider() {
     use std::sync::Once;
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -1399,7 +1399,7 @@ impl VerifyCaCertVerifier {
         let provider = match rustls::crypto::CryptoProvider::get_default() {
             Some(provider) => provider.clone(),
             None => {
-                let provider = rustls::crypto::ring::default_provider();
+                let provider = rustls::crypto::aws_lc_rs::default_provider();
                 let supported = provider.signature_verification_algorithms;
                 // Ignore the error from losing an install race — another
                 // caller's install still leaves a usable default installed.
@@ -1480,7 +1480,7 @@ impl NoCertVerifier {
         let provider = match rustls::crypto::CryptoProvider::get_default() {
             Some(provider) => provider.clone(),
             None => {
-                let provider = rustls::crypto::ring::default_provider();
+                let provider = rustls::crypto::aws_lc_rs::default_provider();
                 let supported = provider.signature_verification_algorithms;
                 // Ignore the error from losing an install race — another
                 // caller's install still leaves a usable default installed.

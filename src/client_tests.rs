@@ -1268,7 +1268,7 @@ fn build_tls_connector_require_builds_successfully_with_no_ssl_ca() {
 // builds a `ClientConfig`/`WebPkiServerVerifier` directly, with no such side
 // effect. (`prefer`/`allow`/unset now go through `NoCertVerifier::new()` too
 // after #192, and `disable` never reaches `build_tls_connector` at all.) In
-// rustls 0.23 with only the `ring` feature enabled (no auto-install), the
+// rustls 0.23 with only the `aws_lc_rs` feature enabled (no auto-install), the
 // first TLS operation in the *process* to reach `ClientConfig::builder()` (or
 // `WebPkiServerVerifier::builder()`, or `with_platform_verifier()`) panics
 // with "no process-level CryptoProvider available" unless something
