@@ -6445,6 +6445,23 @@ mod podman {
         }
     }
 
+    /// #237: a server that accepts only the post-quantum `X25519MLKEM768` key
+    /// exchange (as AWS RDS can) failed every TLS mode with "error performing
+    /// TLS handshake" while the plugin used ring, which has no such group.
+    #[tokio::test]
+    #[ignore = "needs the podman post-quantum TLS server (tests/podman/env.sh up: PG_PLUGIN_TEST_PQ_TLS_PORT)"]
+    async fn tls_connects_to_a_server_that_only_accepts_post_quantum_key_exchange() {
+        let _guard = POOLS_TEST_LOCK.lock().await;
+        for mode in ["require", "verify-ca", "verify-full"] {
+            let mut t = tls_transport(mode, false);
+            t.params.port = Some(env_var("PG_PLUGIN_TEST_PQ_TLS_PORT").parse().unwrap());
+            POOLS.lock().unwrap().remove(&connection_key(&t.params));
+            crate::client::test_connection(&t.params)
+                .await
+                .unwrap_or_else(|e| panic!("{mode}: {e}"));
+        }
+    }
+
     #[tokio::test]
     #[ignore = "needs the podman TLS server (tests/podman/env.sh up: PG_PLUGIN_TEST_TLS_PORT/CERTS)"]
     async fn protected_calls_work_with_a_client_certificate() {

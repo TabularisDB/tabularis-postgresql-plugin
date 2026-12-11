@@ -1311,6 +1311,23 @@ fn build_tls_connector_prefer_mode_builds_successfully() {
     build_tls_connector(&params).expect("prefer mode must build a connector without panicking");
 }
 
+// Coverage for #237: a server that only accepts the post-quantum
+// `X25519MLKEM768` key exchange (e.g. AWS RDS enforcing it) fails the TLS 1.3
+// handshake unless the client offers that group. ring offers no post-quantum
+// group at all, so switching the provider back to ring fails this test. The
+// live end of this lives in `client_live_tests::podman`.
+#[test]
+fn installed_crypto_provider_offers_post_quantum_key_exchange() {
+    build_tls_connector(&params_with_ssl("require")).expect("require must build a connector");
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .expect("build_tls_connector must install a process-wide CryptoProvider");
+    let groups: Vec<rustls::NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+    assert!(
+        groups.contains(&rustls::NamedGroup::X25519MLKEM768),
+        "the provider must offer X25519MLKEM768 (#237), got {groups:?}"
+    );
+}
+
 #[test]
 fn build_tls_connector_disable_mode_does_not_build_a_tls_connector() {
     // `disable` never reaches `build_tls_connector` in production — `uses_tls`
