@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Throwaway servers for the live tests CI cannot run: TLS (verify-full, mutual
-# TLS), PgBouncer in transaction and session mode, and a real Unix socket.
+# TLS, post-quantum-only key exchange), PgBouncer in transaction and session
+# mode, and a real Unix socket.
 #
 #   tests/podman/env.sh up       start everything, print the env vars to export
 #   tests/podman/env.sh env      print the env vars again
@@ -17,8 +18,10 @@ set -euo pipefail
 # Resolved: podman mounts the real path, and macOS /tmp is a symlink it will not follow.
 DIR="${RO_ENV_DIR:-/private/tmp/ro-live-env}"
 PG_IMAGE="${RO_PG_IMAGE:-docker.io/library/postgres:16}"
+# ssl_groups needs PostgreSQL 18; X25519MLKEM768 needs OpenSSL 3.5 (Debian 13 images).
+PQ_IMAGE="${RO_PQ_IMAGE:-docker.io/library/postgres:18}"
 PGB_IMAGE="${RO_PGB_IMAGE:-docker.io/edoburu/pgbouncer:v1.23.1-p3}"
-TLS_PORT=55433 TXN_PORT=64331 SESSION_PORT=64332 MULTI_PORT=64333 SOCK_PORT=55434
+TLS_PORT=55433 PQ_TLS_PORT=55435 TXN_PORT=64331 SESSION_PORT=64332 MULTI_PORT=64333 SOCK_PORT=55434
 SOCK_DIR="$DIR/sock"
 NATIVE_BIN="${RO_NATIVE_PG_BIN:-/opt/homebrew/opt/postgresql@16/bin}"
 
@@ -69,6 +72,20 @@ HBA
     "CREATE ROLE mtls_user LOGIN; GRANT ALL ON SCHEMA public TO mtls_user;" >/dev/null
 }
 
+# Accepts only TLS 1.3 with the post-quantum X25519MLKEM768 key exchange, as an
+# AWS RDS instance can (#237). A client without that group fails the handshake.
+pq_tls_server() {
+  podman rm -f ro-pq-tls >/dev/null 2>&1 || true
+  podman run -d --name ro-pq-tls -p "127.0.0.1:$PQ_TLS_PORT:5432" -v "$DIR/certs:/certs:ro" \
+    -e POSTGRES_PASSWORD=password -e POSTGRES_DB=testdb "$PQ_IMAGE" bash -c '
+      mkdir -p /tls && cp /certs/server.crt /certs/server.key /tls/ &&
+      chown -R postgres:postgres /tls && chmod 600 /tls/server.key &&
+      exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tls/server.crt \
+        -c ssl_key_file=/tls/server.key -c ssl_min_protocol_version=TLSv1.3 \
+        -c ssl_groups=X25519MLKEM768' >/dev/null
+  wait_for 60 podman exec ro-pq-tls pg_isready -U postgres
+}
+
 pgbouncer() { # name port mode pool_size
   podman rm -f "$1" >/dev/null 2>&1 || true
   # Pool size 1: the next client always lands on the connection the last one used.
@@ -95,6 +112,7 @@ export PG_PLUGIN_TEST_POOLER_PORT=$TXN_PORT
 export PG_PLUGIN_TEST_SESSION_POOLER_PORT=$SESSION_PORT
 export PG_PLUGIN_TEST_MULTI_POOLER_PORT=$MULTI_PORT
 export PG_PLUGIN_TEST_TLS_PORT=$TLS_PORT PG_PLUGIN_TEST_TLS_CERTS=$DIR/certs
+export PG_PLUGIN_TEST_PQ_TLS_PORT=$PQ_TLS_PORT
 export PG_PLUGIN_TEST_UNIX_SOCKET=$SOCK_DIR/.s.PGSQL.$SOCK_PORT
 ENV
 }
@@ -106,7 +124,7 @@ case "${1:-}" in
     done
     [ -x "$NATIVE_BIN/pg_ctl" ] || { echo "$0: no native PostgreSQL at $NATIVE_BIN (set RO_NATIVE_PG_BIN)" >&2; exit 1; }
     pg_isready -h 127.0.0.1 -p 54320 >/dev/null || { echo "the CI-style server on :54320 is not running" >&2; exit 1; }
-    certs; tls_server
+    certs; tls_server; pq_tls_server
     pgbouncer ro-pgb-txn "$TXN_PORT" transaction 1
     pgbouncer ro-pgb-session "$SESSION_PORT" session 1
     pgbouncer ro-pgb-multi "$MULTI_PORT" transaction 4
@@ -117,7 +135,7 @@ case "${1:-}" in
     print_env ;;
   env) print_env ;;
   down)
-    podman rm -f ro-tls ro-pgb-txn ro-pgb-session ro-pgb-multi >/dev/null 2>&1 || true
+    podman rm -f ro-tls ro-pq-tls ro-pgb-txn ro-pgb-session ro-pgb-multi >/dev/null 2>&1 || true
     "$NATIVE_BIN/pg_ctl" -D "$DIR/native" stop -m immediate >/dev/null 2>&1 || true
     # Only ever removes a directory this script made: it holds a marker file.
     if [ -f "$DIR/certs/ca.crt" ] && [ -d "$DIR/native" -o -d "$DIR/certs" ]; then rm -rf "$DIR"; else echo "refusing to remove $DIR: it was not created by this script" >&2; fi ;;
