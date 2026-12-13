@@ -15,7 +15,7 @@ fn privilege_catalog_exposes_postgres_scopes_and_no_host() {
 fn role_and_password_sql_escapes_identifiers_and_quotes() {
     assert_eq!(
         create_role_sql("ai\"reader", "p'wd\\1", Some(true)).unwrap(),
-        "CREATE ROLE \"ai\"\"reader\" LOGIN PASSWORD 'p''wd\\1'"
+        "CREATE ROLE \"ai\"\"reader\" LOGIN PASSWORD E'p''wd\\\\1'"
     );
     assert_eq!(
         create_role_sql("group role", "", Some(false)).unwrap(),
@@ -190,6 +190,81 @@ fn rejects_injection_out_of_scope_and_missing_schema_for_table() {
         Some("users"),
         &["SELECT".into()],
         true,
+    )
+    .is_err());
+
+    // Conflicting database and schema scopes
+    assert!(apply_privileges_sqls(
+        "bob",
+        Some("app"),
+        Some("public"),
+        None,
+        &["USAGE".into()],
+        true,
+    )
+    .is_err());
+
+    // ALL PRIVILEGES subsumes other privileges on grant and revoke
+    assert_eq!(
+        apply_privileges_sqls(
+            "bob",
+            None,
+            Some("public"),
+            Some("users"),
+            &["SELECT".into(), "ALL PRIVILEGES".into(), "INSERT".into()],
+            true,
+        )
+        .unwrap(),
+        vec!["GRANT ALL PRIVILEGES ON TABLE \"public\".\"users\" TO \"bob\""]
+    );
+    assert_eq!(
+        apply_privileges_sqls(
+            "bob",
+            None,
+            Some("public"),
+            Some("users"),
+            &["SELECT".into(), "ALL PRIVILEGES".into()],
+            false,
+        )
+        .unwrap(),
+        vec!["REVOKE ALL PRIVILEGES ON TABLE \"public\".\"users\" FROM \"bob\""]
+    );
+
+    // GRANT OPTION alone resolves against held privileges or fails when none held
+    let held = vec![ObjectAclEntry {
+        database: None,
+        schema: Some("public".into()),
+        table: Some("users".into()),
+        privilege: "SELECT".into(),
+        is_grantable: false,
+    }];
+    let scope = is_standalone_grant_option(
+        None,
+        Some("public"),
+        Some("users"),
+        &["GRANT OPTION".into()],
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let expanded = resolve_standalone_grant_option_privileges(
+        scope,
+        None,
+        Some("public"),
+        Some("users"),
+        &held,
+    )
+    .unwrap();
+    assert_eq!(
+        expanded,
+        vec!["SELECT".to_string(), "GRANT OPTION".to_string()]
+    );
+    assert!(resolve_standalone_grant_option_privileges(
+        scope,
+        None,
+        Some("public"),
+        Some("other"),
+        &held,
     )
     .is_err());
 

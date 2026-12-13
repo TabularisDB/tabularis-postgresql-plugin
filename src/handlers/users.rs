@@ -147,11 +147,28 @@ fn validate_password(password: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Escapes a PostgreSQL single-quoted string literal (`'` -> `''`).
-/// PostgreSQL 9.1+ uses `standard_conforming_strings = on` by default so
-/// backslashes stay literal.
+/// Escapes a PostgreSQL single-quoted string literal so it is parsed safely
+/// regardless of `standard_conforming_strings`: uses `E'...'` when backslashes
+/// or control characters appear, and `'...'` otherwise.
 pub(crate) fn pg_string_literal(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    if s.contains('\\') || s.chars().any(char::is_control) {
+        let mut out = String::with_capacity(s.len() + 4);
+        out.push_str("E'");
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("''"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        out
+    } else {
+        format!("'{}'", s.replace('\'', "''"))
+    }
 }
 
 /// Validates one privilege keyword against the allow-list for `scope` and
@@ -235,14 +252,15 @@ fn resolve_target(
                 Scope::Database,
             ))
         }
-        (_, Some(s), None) => {
+        (Some(_), Some(_), _) => Err("Cannot specify both database and schema scopes".to_string()),
+        (None, Some(s), None) => {
             validate_non_empty(s, "Schema name")?;
             Ok((
                 Some(format!("SCHEMA {}", quote_identifier(s))),
                 Scope::Schema,
             ))
         }
-        (_, Some(s), Some(t)) => {
+        (None, Some(s), Some(t)) => {
             validate_non_empty(s, "Schema name")?;
             validate_non_empty(t, "Table name")?;
             Ok((Some(format!("TABLE {}", qualified(s, t))), Scope::Table))
@@ -312,6 +330,11 @@ pub(crate) fn apply_privileges_sqls(
         } else if !list.contains(&canon) {
             list.push(canon);
         }
+    }
+    // PostgreSQL's GRANT/REVOKE syntax forbids combining `ALL [PRIVILEGES]`
+    // with other privilege keywords; `ALL PRIVILEGES` already subsumes them.
+    if list.iter().any(|p| p == "ALL PRIVILEGES") {
+        list.retain(|p| p == "ALL PRIVILEGES");
     }
 
     if grant {
@@ -645,8 +668,10 @@ async fn exec_get_db_users(conn_params: &ConnectionParams) -> Result<Vec<DbUserI
                 }
             })
             .collect()),
-        Err(_) => {
-            // Unprivileged/restricted fallback: always expose the connected role.
+        Err(err)
+            if err.contains("42501") || err.to_ascii_lowercase().contains("permission denied") =>
+        {
+            // Unprivileged/restricted catalog fallback: expose only the connected role.
             let rows = client::query_rows(conn_params, "SELECT current_user::text AS rolname", &[])
                 .await?;
             let name = rows
@@ -661,26 +686,21 @@ async fn exec_get_db_users(conn_params: &ConnectionParams) -> Result<Vec<DbUserI
                 is_superuser: None,
             }])
         }
+        Err(err) => Err(err),
     }
 }
 
-async fn fetch_role_flags(
-    conn_params: &ConnectionParams,
-    user: &str,
-) -> Result<Option<RoleFlags>, String> {
+async fn fetch_role_flags(conn_params: &ConnectionParams, user: &str) -> Result<RoleFlags, String> {
     let sql = r#"
         SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolinherit, rolreplication, rolbypassrls
         FROM pg_roles
         WHERE rolname = $1
     "#;
-    let rows = match client::query_rows(conn_params, sql, &[&user]).await {
-        Ok(r) => r,
-        Err(_) => return Ok(None),
-    };
+    let rows = client::query_rows(conn_params, sql, &[&user]).await?;
     let Some(r) = rows.first() else {
-        return Ok(None);
+        return Err(format!("Role \"{user}\" does not exist"));
     };
-    Ok(Some(RoleFlags {
+    Ok(RoleFlags {
         can_login: r.try_get("rolcanlogin").unwrap_or(false),
         is_superuser: r.try_get("rolsuper").unwrap_or(false),
         can_create_db: r.try_get("rolcreatedb").unwrap_or(false),
@@ -688,7 +708,7 @@ async fn fetch_role_flags(
         inherit: r.try_get("rolinherit").unwrap_or(false),
         replication: r.try_get("rolreplication").unwrap_or(false),
         bypass_rls: r.try_get("rolbypassrls").unwrap_or(false),
-    }))
+    })
 }
 
 async fn fetch_object_acls(
@@ -706,16 +726,14 @@ async fn fetch_object_acls(
         WHERE r.rolname = $1
         ORDER BY d.datname, acl.privilege_type
     "#;
-    if let Ok(rows) = client::query_rows(conn_params, db_sql, &[&user]).await {
-        for r in rows {
-            entries.push(ObjectAclEntry {
-                database: r.try_get("db_name").ok(),
-                schema: None,
-                table: None,
-                privilege: r.try_get("priv").unwrap_or_default(),
-                is_grantable: r.try_get("is_grantable").unwrap_or(false),
-            });
-        }
+    for r in client::query_rows(conn_params, db_sql, &[&user]).await? {
+        entries.push(ObjectAclEntry {
+            database: r.try_get("db_name").ok(),
+            schema: None,
+            table: None,
+            privilege: r.try_get("priv").unwrap_or_default(),
+            is_grantable: r.try_get("is_grantable").unwrap_or(false),
+        });
     }
 
     // Schema grants
@@ -727,16 +745,14 @@ async fn fetch_object_acls(
         WHERE r.rolname = $1
         ORDER BY n.nspname, acl.privilege_type
     "#;
-    if let Ok(rows) = client::query_rows(conn_params, schema_sql, &[&user]).await {
-        for r in rows {
-            entries.push(ObjectAclEntry {
-                database: None,
-                schema: r.try_get("schema_name").ok(),
-                table: None,
-                privilege: r.try_get("priv").unwrap_or_default(),
-                is_grantable: r.try_get("is_grantable").unwrap_or(false),
-            });
-        }
+    for r in client::query_rows(conn_params, schema_sql, &[&user]).await? {
+        entries.push(ObjectAclEntry {
+            database: None,
+            schema: r.try_get("schema_name").ok(),
+            table: None,
+            privilege: r.try_get("priv").unwrap_or_default(),
+            is_grantable: r.try_get("is_grantable").unwrap_or(false),
+        });
     }
 
     // Table / view / materialized view / foreign table grants
@@ -771,7 +787,7 @@ async fn exec_get_db_user_privileges(
     validate_non_empty(user, "Role name")?;
     let flags = fetch_role_flags(conn_params, user).await?;
     let acls = fetch_object_acls(conn_params, user).await?;
-    Ok(build_grant_sets(flags.as_ref(), &acls))
+    Ok(build_grant_sets(Some(&flags), &acls))
 }
 
 async fn exec_get_db_user_grants(
@@ -781,25 +797,23 @@ async fn exec_get_db_user_grants(
     validate_non_empty(user, "Role name")?;
     let mut lines = Vec::new();
 
-    if let Some(flags) = fetch_role_flags(conn_params, user).await? {
-        lines.push(format_raw_role_attributes(user, &flags));
-    }
+    let flags = fetch_role_flags(conn_params, user).await?;
+    lines.push(format_raw_role_attributes(user, &flags));
 
-    // Role memberships
+    // Role memberships (GROUP BY avoids duplicate lines on PG16+ multiple grantors)
     let member_sql = r#"
-        SELECT r.rolname::text AS parent_role, m.admin_option
+        SELECT r.rolname::text AS parent_role, bool_or(m.admin_option) AS admin_option
         FROM pg_auth_members m
         JOIN pg_roles member ON member.oid = m.member
         JOIN pg_roles r ON r.oid = m.roleid
         WHERE member.rolname = $1
+        GROUP BY r.rolname
         ORDER BY r.rolname
     "#;
-    if let Ok(rows) = client::query_rows(conn_params, member_sql, &[&user]).await {
-        for r in rows {
-            let parent: String = r.try_get("parent_role").unwrap_or_default();
-            let admin: bool = r.try_get("admin_option").unwrap_or(false);
-            lines.push(format_raw_role_membership(&parent, user, admin));
-        }
+    for r in client::query_rows(conn_params, member_sql, &[&user]).await? {
+        let parent: String = r.try_get("parent_role").unwrap_or_default();
+        let admin: bool = r.try_get("admin_option").unwrap_or(false);
+        lines.push(format_raw_role_membership(&parent, user, admin));
     }
 
     // Object grants grouped by (target_sql, is_grantable)
@@ -835,27 +849,24 @@ async fn exec_get_db_user_grants(
           AND r.rolname = $1
         ORDER BY n.nspname, c.relname, acl.privilege_type, a.attnum
     "#;
-    if let Ok(rows) = client::query_rows(conn_params, col_sql, &[&user]).await {
-        let mut col_grouped: BTreeMap<(String, String, String, bool), Vec<String>> =
-            BTreeMap::new();
-        for r in rows {
-            let schema: String = r.try_get("schema_name").unwrap_or_default();
-            let table: String = r.try_get("table_name").unwrap_or_default();
-            let col: String = r.try_get("col_name").unwrap_or_default();
-            let priv_kw: String = r.try_get("priv").unwrap_or_default();
-            let grant_opt: bool = r.try_get("is_grantable").unwrap_or(false);
-            let cols = col_grouped
-                .entry((schema, table, priv_kw, grant_opt))
-                .or_default();
-            if !cols.contains(&col) {
-                cols.push(col);
-            }
+    let mut col_grouped: BTreeMap<(String, String, String, bool), Vec<String>> = BTreeMap::new();
+    for r in client::query_rows(conn_params, col_sql, &[&user]).await? {
+        let schema: String = r.try_get("schema_name").unwrap_or_default();
+        let table: String = r.try_get("table_name").unwrap_or_default();
+        let col: String = r.try_get("col_name").unwrap_or_default();
+        let priv_kw: String = r.try_get("priv").unwrap_or_default();
+        let grant_opt: bool = r.try_get("is_grantable").unwrap_or(false);
+        let cols = col_grouped
+            .entry((schema, table, priv_kw, grant_opt))
+            .or_default();
+        if !cols.contains(&col) {
+            cols.push(col);
         }
-        for ((schema, table, priv_kw, grant_opt), cols) in col_grouped {
-            lines.push(format_raw_column_grant(
-                user, &schema, &table, &priv_kw, &cols, grant_opt,
-            ));
-        }
+    }
+    for ((schema, table, priv_kw, grant_opt), cols) in col_grouped {
+        lines.push(format_raw_column_grant(
+            user, &schema, &table, &priv_kw, &cols, grant_opt,
+        ));
     }
 
     // Default privileges
@@ -873,28 +884,25 @@ async fn exec_get_db_user_grants(
         WHERE r.rolname = $1
         ORDER BY owner.rolname, schema_name, d.defaclobjtype, acl.privilege_type
     "#;
-    if let Ok(rows) = client::query_rows(conn_params, def_sql, &[&user]).await {
-        let mut def_grouped: BTreeMap<(String, String, String, bool), Vec<String>> =
-            BTreeMap::new();
-        for r in rows {
-            let owner: String = r.try_get("owner_role").unwrap_or_default();
-            let schema: String = r.try_get("schema_name").unwrap_or_default();
-            let obj_type: String = r.try_get("obj_type").unwrap_or_default();
-            let priv_kw: String = r.try_get("priv").unwrap_or_default();
-            let grant_opt: bool = r.try_get("is_grantable").unwrap_or(false);
-            let privs = def_grouped
-                .entry((owner, schema, obj_type, grant_opt))
-                .or_default();
-            if !privs.contains(&priv_kw) {
-                privs.push(priv_kw);
-            }
+    let mut def_grouped: BTreeMap<(String, String, String, bool), Vec<String>> = BTreeMap::new();
+    for r in client::query_rows(conn_params, def_sql, &[&user]).await? {
+        let owner: String = r.try_get("owner_role").unwrap_or_default();
+        let schema: String = r.try_get("schema_name").unwrap_or_default();
+        let obj_type: String = r.try_get("obj_type").unwrap_or_default();
+        let priv_kw: String = r.try_get("priv").unwrap_or_default();
+        let grant_opt: bool = r.try_get("is_grantable").unwrap_or(false);
+        let privs = def_grouped
+            .entry((owner, schema, obj_type, grant_opt))
+            .or_default();
+        if !privs.contains(&priv_kw) {
+            privs.push(priv_kw);
         }
-        for ((owner, schema, obj_type, grant_opt), privs) in def_grouped {
-            let schema_opt = (!schema.is_empty()).then_some(schema.as_str());
-            lines.push(format_raw_default_acl(
-                &owner, schema_opt, &obj_type, &privs, user, grant_opt,
-            ));
-        }
+    }
+    for ((owner, schema, obj_type, grant_opt), privs) in def_grouped {
+        let schema_opt = (!schema.is_empty()).then_some(schema.as_str());
+        lines.push(format_raw_default_acl(
+            &owner, schema_opt, &obj_type, &privs, user, grant_opt,
+        ));
     }
 
     Ok(lines)
@@ -933,6 +941,62 @@ async fn exec_set_db_user_password(
         .map(|_| ())
 }
 
+pub(crate) fn is_standalone_grant_option(
+    database: Option<&str>,
+    schema: Option<&str>,
+    table: Option<&str>,
+    privileges: &[String],
+    grant: bool,
+) -> Result<Option<Scope>, String> {
+    if !grant || privileges.is_empty() {
+        return Ok(None);
+    }
+    let (_, scope) = resolve_target(database, schema, table)?;
+    if scope == Scope::Global {
+        return Ok(None);
+    }
+    let mut only_grant_option = false;
+    for p in privileges {
+        let canon = canonical_privilege(p, scope)?;
+        if canon == "GRANT OPTION" {
+            only_grant_option = true;
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(only_grant_option.then_some(scope))
+}
+
+pub(crate) fn resolve_standalone_grant_option_privileges(
+    scope: Scope,
+    database: Option<&str>,
+    schema: Option<&str>,
+    table: Option<&str>,
+    entries: &[ObjectAclEntry],
+) -> Result<Vec<String>, String> {
+    let db = database.map(str::trim).filter(|s| !s.is_empty());
+    let sch = schema.map(str::trim).filter(|s| !s.is_empty());
+    let tbl = table.map(str::trim).filter(|s| !s.is_empty());
+    let mut resolved = Vec::new();
+    for entry in entries {
+        if entry.database.as_deref() == db
+            && entry.schema.as_deref() == sch
+            && entry.table.as_deref() == tbl
+        {
+            if let Ok(canon) = canonical_privilege(&entry.privilege, scope) {
+                if !resolved.contains(&canon) {
+                    resolved.push(canon);
+                }
+            }
+        }
+    }
+    if resolved.is_empty() {
+        return Err("Select at least one privilege alongside GRANT OPTION".to_string());
+    }
+    resolved.push("GRANT OPTION".to_string());
+    Ok(resolved)
+}
+
 async fn exec_apply_db_user_privileges(
     conn_params: &ConnectionParams,
     user: &str,
@@ -943,11 +1007,32 @@ async fn exec_apply_db_user_privileges(
     grant: bool,
 ) -> Result<(), String> {
     check_writable(conn_params)?;
-    let stmts = apply_privileges_sqls(user, database, schema, table, privileges, grant)?;
-    for sql in stmts {
-        client::execute_typed(conn_params, &sql, &[]).await?;
+    let expanded;
+    let effective_privileges = if let Some(scope) =
+        is_standalone_grant_option(database, schema, table, privileges, grant)?
+    {
+        let acls = fetch_object_acls(conn_params, user).await?;
+        expanded =
+            resolve_standalone_grant_option_privileges(scope, database, schema, table, &acls)?;
+        expanded.as_slice()
+    } else {
+        privileges
+    };
+    let stmts = apply_privileges_sqls(user, database, schema, table, effective_privileges, grant)?;
+    if stmts.len() == 1 {
+        return client::execute_typed(conn_params, &stmts[0], &[])
+            .await
+            .map(|_| ());
     }
-    Ok(())
+    let mut pg_client = client::get_pool_client(conn_params).await?;
+    let tx = pg_client
+        .transaction()
+        .await
+        .map_err(|e| client::format_pg_error(&e))?;
+    tx.batch_execute(&stmts.join("; "))
+        .await
+        .map_err(|e| client::format_pg_error(&e))?;
+    tx.commit().await.map_err(|e| client::format_pg_error(&e))
 }
 
 #[cfg(test)]
