@@ -2,6 +2,9 @@
 
 pub mod blob;
 pub mod connection;
+pub mod copy;
+#[cfg(test)]
+mod copy_tests;
 pub mod crud;
 pub mod ddl;
 pub mod metadata;

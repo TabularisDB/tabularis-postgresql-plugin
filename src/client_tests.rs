@@ -1268,7 +1268,7 @@ fn build_tls_connector_require_builds_successfully_with_no_ssl_ca() {
 // builds a `ClientConfig`/`WebPkiServerVerifier` directly, with no such side
 // effect. (`prefer`/`allow`/unset now go through `NoCertVerifier::new()` too
 // after #192, and `disable` never reaches `build_tls_connector` at all.) In
-// rustls 0.23 with only the `ring` feature enabled (no auto-install), the
+// rustls 0.23 with only the `aws_lc_rs` feature enabled (no auto-install), the
 // first TLS operation in the *process* to reach `ClientConfig::builder()` (or
 // `WebPkiServerVerifier::builder()`, or `with_platform_verifier()`) panics
 // with "no process-level CryptoProvider available" unless something
@@ -1309,6 +1309,23 @@ fn build_tls_connector_prefer_mode_builds_successfully() {
     // The connector must still build without panicking.
     let params = params_with_ssl("prefer");
     build_tls_connector(&params).expect("prefer mode must build a connector without panicking");
+}
+
+// Coverage for #237: a server that only accepts the post-quantum
+// `X25519MLKEM768` key exchange (e.g. AWS RDS enforcing it) fails the TLS 1.3
+// handshake unless the client offers that group. ring offers no post-quantum
+// group at all, so switching the provider back to ring fails this test. The
+// live end of this lives in `client_live_tests::podman`.
+#[test]
+fn installed_crypto_provider_offers_post_quantum_key_exchange() {
+    build_tls_connector(&params_with_ssl("require")).expect("require must build a connector");
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .expect("build_tls_connector must install a process-wide CryptoProvider");
+    let groups: Vec<rustls::NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+    assert!(
+        groups.contains(&rustls::NamedGroup::X25519MLKEM768),
+        "the provider must offer X25519MLKEM768 (#237), got {groups:?}"
+    );
 }
 
 #[test]

@@ -86,8 +86,14 @@ async fn fetch_blob_bytes(
             log::warn!("Failed to load PostgreSQL column types for {schema}.{table}: {error}; row matching may fail");
             Default::default()
         });
+    // build_pk_map_predicate expects a name -> type-name map; project
+    // ColumnTypeInfo down to just the type_name string.
+    let column_type_names: std::collections::HashMap<String, String> = column_types
+        .iter()
+        .map(|(k, v)| (k.clone(), v.type_name.clone()))
+        .collect();
 
-    let (predicate, owned_params) = build_pk_map_predicate(pk_map, &column_types, 1)?;
+    let (predicate, owned_params) = build_pk_map_predicate(pk_map, &column_type_names, 1)?;
     let query = format!(
         "SELECT \"{}\" FROM {} WHERE {}",
         col_name.replace('"', "\"\""),

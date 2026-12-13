@@ -12,10 +12,10 @@
 
 use super::{
     build_search_path_sql, error_aborts_open_txn_inner, in_transaction_after_outcome,
-    raw_explain_output, reads_only, returns_result_set, sets_session_local_state,
-    should_short_circuit_on_prepare_err, strip_leading_sql_comments,
-    supports_trailing_limit_clause, transaction_effect, travels_with_search_path,
-    TransactionEffect, PREPEND_SEARCH_PATH_SQL,
+    manual_commit_without_session, raw_explain_output, reads_only, returns_result_set,
+    sets_session_local_state, should_short_circuit_on_prepare_err, starts_manual_transaction,
+    strip_leading_sql_comments, supports_trailing_limit_clause, transaction_effect,
+    travels_with_search_path, TabSession, TransactionEffect, PREPEND_SEARCH_PATH_SQL,
 };
 use crate::models::ConnectionParams;
 
@@ -144,6 +144,37 @@ fn supports_trailing_limit_clause_does_not_silently_disable_cte_pagination() {
     assert!(supports_trailing_limit_clause(
         "WITH t AS (SELECT 1) SELECT * FROM t"
     ));
+}
+
+#[test]
+fn only_read_only_ctes_support_sql_pagination() {
+    for sql in [
+        "WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n<3) TABLE seq",
+        r#"WITH "update" AS NOT MATERIALIZED (SELECT $q$), UPDATE ($q$), b AS (TABLE "update") SELECT * FROM b"#,
+        "WITH a AS (WITH b AS (SELECT ((1))) TABLE b) /* /*nested*/ ) */ VALUES ('DELETE')",
+        "WITH a AS (SELECT 1) -- INSERT\n SELECT * FROM a;",
+        "/* outer /* inner */ SELECT */ WITH a$b AS ((SELECT 1)) TABLE a$b",
+        r"WITH a AS (SELECT E'can\'t ) DELETE') TABLE a",
+    ] {
+        assert!(supports_trailing_limit_clause(sql), "{sql}");
+    }
+    for sql in [
+        "WITH a AS (VALUES (1)) INSERT INTO t SELECT * FROM a ON CONFLICT DO NOTHING RETURNING id",
+        "WITH a AS (VALUES (1)), b AS (UPDATE t SET n=n+1 RETURNING n) TABLE b",
+        "WITH a AS (DELETE FROM t RETURNING id) SELECT * FROM a",
+        "WITH a AS (SELECT 1) MERGE INTO t USING a ON false WHEN NOT MATCHED THEN DO NOTHING",
+        "WITH a AS (SELECT 1) SELECT * INTO new_table FROM a",
+        "WITH a AS (SELECT (1) SELECT * FROM a",
+        "WITH a AS (unknown command) SELECT * FROM a",
+        "WITH RECURSIVE a(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM a WHERE n<3) SEARCH DEPTH FIRST BY n SET ord TABLE a",
+        "WITH a AS (SELECT 1) SELECT 'unterminated",
+        r"WITH a AS (SELECT 'ambiguous\') TABLE a",
+        "WITH a AS (SELECT 1) TABLE a /* unterminated",
+        "WITH a AS (WITH b AS (DELETE FROM t RETURNING id) TABLE b) SELECT * FROM a",
+        "WITH a AS (SELECT 1) TABLE a; DELETE FROM t",
+    ] {
+        assert!(!supports_trailing_limit_clause(sql), "{sql}");
+    }
 }
 
 #[test]
@@ -880,4 +911,61 @@ fn strip_leading_sql_comments_ends_a_line_comment_at_a_carriage_return() {
     assert_eq!(strip_leading_sql_comments("-- x\rSELECT 1"), "SELECT 1");
     assert_eq!(strip_leading_sql_comments("-- x\r\nSELECT 1"), "SELECT 1");
     assert!(returns_result_set("-- x\rSELECT 1"));
+}
+
+#[test]
+fn a_manual_commit_run_starts_the_transaction_only_when_none_is_open() {
+    let update = "UPDATE t SET a = 1";
+    assert!(starts_manual_transaction(true, false, update));
+    assert!(
+        !starts_manual_transaction(true, true, update),
+        "the pinned transaction continues"
+    );
+    assert!(
+        !starts_manual_transaction(false, false, update),
+        "auto-commit is unchanged"
+    );
+}
+
+#[test]
+fn a_typed_begin_opens_the_manual_commit_transaction_itself() {
+    // Starting one first would turn this BEGIN into a no-op and lose its isolation level.
+    assert!(!starts_manual_transaction(
+        true,
+        false,
+        "BEGIN ISOLATION LEVEL SERIALIZABLE"
+    ));
+    assert!(starts_manual_transaction(true, false, "COMMIT"));
+}
+
+#[test]
+fn manual_commit_needs_a_session() {
+    assert!(manual_commit_without_session(
+        &serde_json::json!({"query": "UPDATE t SET a = 1", "manual_commit": true})
+    ));
+    assert!(!manual_commit_without_session(
+        &serde_json::json!({"session_id": "tab", "manual_commit": true})
+    ));
+    assert!(!manual_commit_without_session(
+        &serde_json::json!({"query": "SELECT 1"})
+    ));
+}
+
+#[test]
+fn tab_session_reads_the_manual_commit_flag() {
+    let params = serde_json::json!({"session_id": "tab", "manual_commit": true});
+    assert_eq!(
+        TabSession::from_params(&params),
+        Some(TabSession {
+            id: "tab",
+            manual_commit: true
+        })
+    );
+    // Hosts without the capability send no flag: auto-commit.
+    let params = serde_json::json!({"session_id": "tab"});
+    assert_eq!(
+        TabSession::from_params(&params).map(|s| s.manual_commit),
+        Some(false)
+    );
+    assert_eq!(TabSession::from_params(&serde_json::json!({})), None);
 }

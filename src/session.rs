@@ -100,10 +100,11 @@ pub async fn lock(session_id: &str) -> OwnedMutexGuard<Slot> {
 /// slots nothing holds. A slot in use by a run is skipped.
 pub async fn sweep_idle() {
     let mut expired = Vec::new();
+    let mut expired_session_ids = Vec::new();
     {
         let now = Instant::now();
         let mut map = sessions().lock().await;
-        map.retain(|_, slot| {
+        map.retain(|key, slot| {
             let Ok(mut guard) = slot.try_lock() else {
                 return true;
             };
@@ -113,6 +114,7 @@ pub async fn sweep_idle() {
                 .is_some_and(|s| now.duration_since(s.last_used) > MAX_IDLE)
             {
                 expired.extend(guard.take());
+                expired_session_ids.push(key.clone());
             }
             // Only the map holds it and nothing is pinned, so nobody can be waiting on it.
             guard.0.is_some() || Arc::strong_count(slot) > 1
@@ -129,6 +131,42 @@ pub async fn sweep_idle() {
     );
     for client in expired {
         rollback_and_release(client).await;
+    }
+    // Clear the copy-session query tracker for each swept session (#220 item 5).
+    for sid in &expired_session_ids {
+        crate::handlers::copy::clear_copy_session_query(sid);
+    }
+}
+
+/// End the transaction pinned to `session_id` with `statement` (`COMMIT` or
+/// `ROLLBACK`), after any run still in flight for it finishes, and release
+/// the connection. A session with nothing pinned has no transaction to end.
+///
+/// A connection whose `COMMIT` or `ROLLBACK` failed is closed rather than
+/// returned to the pool. PostgreSQL has ended the transaction anyway (a
+/// failed `COMMIT` rolls it back), so the session has none left either way.
+pub async fn end_transaction(session_id: &str, statement: &str) -> Result<(), String> {
+    let Some(client) = lock(session_id).await.take() else {
+        return Ok(());
+    };
+    match client.batch_execute(statement).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            drop(Client::take(client));
+            Err(crate::client::format_pg_error(&e))
+        }
+    }
+}
+
+/// Whether `session_id` holds a transaction. A connection is only pinned
+/// while its transaction is open, so this is the session's real state once
+/// any run in flight has finished.
+pub async fn in_transaction(session_id: &str) -> bool {
+    // Read without creating a slot for an id the plugin never saw.
+    let slot = sessions().lock().await.get(session_id).cloned();
+    match slot {
+        Some(slot) => slot.lock_owned().await.0.is_some(),
+        None => false,
     }
 }
 
@@ -147,17 +185,24 @@ pub async fn release(session_id: &str) {
 /// rather than waited for; its connection closes with the process.
 pub async fn release_all() {
     let mut clients: Vec<Client> = Vec::new();
+    let mut session_ids: Vec<String> = Vec::new();
     // A busy slot stays in the map, so the run holding it can still pin into a tracked slot.
     sessions()
         .lock()
         .await
-        .retain(|_, slot| match slot.try_lock() {
+        .retain(|key, slot| match slot.try_lock() {
             Ok(mut guard) => {
                 clients.extend(guard.take());
+                session_ids.push(key.clone());
                 false
             }
             Err(_) => true,
         });
+
+    // Clear the copy-session query tracker for each released session (#220 item 5).
+    for sid in &session_ids {
+        crate::handlers::copy::clear_copy_session_query(sid);
+    }
 
     if clients.is_empty() {
         return;

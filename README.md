@@ -49,6 +49,7 @@ both drivers against the same live database and compares every response.
   - [Whole-database operations](#whole-database-operations)
   - [SQL file import](#sql-file-import)
   - [Protected read-only queries](#protected-read-only-queries)
+  - [Manual commit](#manual-commit)
 - [Building from Source](#building-from-source)
 - [Development](#development)
 - [Changelog](#changelog)
@@ -194,9 +195,12 @@ instead of reconnecting.
 | `get_materialized_views` / `get_materialized_view_definition` / `refresh_materialized_view` | Materialized view lifecycle |
 | `get_routines` / `get_routine_parameters` / `get_routine_definition` | Function/procedure metadata |
 | `get_triggers` / `get_trigger_definition` / `create_trigger` / `drop_trigger` | Trigger lifecycle |
-| `execute_query` / `execute_query_batch` / `explain_query` | Query execution, multi-statement batches, and query plans. Both query methods accept an optional `session_id` that keeps the connection while an explicit transaction is open |
+| `execute_query` / `execute_query_batch` / `explain_query` | Query execution, multi-statement batches, and query plans. Both query methods accept an optional `session_id` that keeps the connection while an explicit transaction is open, and `manual_commit` for an editor tab in Manual commit (see [Manual commit](#manual-commit)) |
 | `execute_read_only_query` | Same request and response as `execute_query`, run in a transaction the database itself will not let write (see [Protected read-only queries](#protected-read-only-queries)) |
+| `read_rows` | Lossless, optionally-snapshot read for host-driven table-to-table copy (see [Table copy](#table-copy)). Returns every non-native value as the server's own `::text` output (full `bytea` as base64) plus the PostgreSQL type name + OID per column. An optional `session_id` pins a `REPEATABLE READ READ ONLY` snapshot across pages; release with `release_session`. Gated by the `table_copy` capability |
+| `insert_records` | Batch typed insert for the table-copy write side (see [Table copy](#table-copy)). Reuses the type-aware binding cascade with column types discovered once per batch, in one transaction so a failed batch writes none of its rows. Gated by the `table_copy` capability |
 | `release_session` | Rolls back and releases the connection a session pinned for an open transaction |
+| `commit_session` / `rollback_session` / `get_session_state` | End a session's transaction, or report whether it holds one (see [Manual commit](#manual-commit)) |
 | `insert_record` / `update_record` / `delete_record` | Row-level CRUD with type-aware value binding |
 | `get_create_table_sql` / `get_add_column_sql` / `get_alter_column_sql` / `get_create_index_sql` / `get_create_foreign_key_sql` / `drop_index` / `drop_foreign_key` | DDL generation and execution |
 | `save_blob_to_file` / `fetch_blob_as_data_url` | BLOB (`bytea`) export and preview |
@@ -322,6 +326,133 @@ call. A closed connection does not close the backend behind a pooler, so the cal
 releases the session-level advisory locks and `PREPARE`d statements it created in
 the same message as its `ROLLBACK`.
 
+### Manual commit
+
+The plugin declares `manual_commit`, so a Tabularis editor tab can run in
+Manual commit: its statements stay in one transaction until the user clicks
+Commit or Rollback (tabularis#1745).
+
+- A request with `"manual_commit": true` and a `session_id` joins the session's
+  transaction. Before each statement that finds no transaction open, the
+  plugin sends `BEGIN`, so the statements after a failure or a typed `COMMIT`
+  in a batch start a new transaction instead of running in autocommit. The
+  connection stays pinned while the transaction is open. A statement that
+  opens the transaction itself (`BEGIN ISOLATION LEVEL SERIALIZABLE`) keeps
+  its own.
+- `"manual_commit": true` without a `session_id` is refused with `-32602`.
+- The `search_path` is set before `BEGIN`, as a session setting. Behind a
+  transaction-mode pooler it is set inside the transaction with `SET LOCAL`,
+  since a statement outside it may reach another backend.
+- `commit_session` and `rollback_session` (`{ "session_id": "..." }`) end the
+  pinned transaction, release the connection and return
+  `{ "in_transaction": false }`. A session with no transaction has nothing to
+  end. A connection whose `COMMIT` or `ROLLBACK` failed is closed instead of
+  going back to the pool.
+- `get_session_state` reports whether the session holds a transaction. A
+  connection is only pinned while its transaction is open, so this is the real
+  state.
+- Calls of one session run in the order the plugin received them, even though
+  several workers serve requests: a `release_session` or `rollback_session`
+  sent after a query waits for it, so the query cannot pin a transaction after
+  its session was released.
+- A statement that fails inside the transaction rolls it back, as before, and
+  the response reports `in_transaction: false`. This includes statements
+  PostgreSQL refuses inside a transaction block, such as `VACUUM` or
+  `CREATE INDEX CONCURRENTLY`.
+- `explain_query` and `execute_read_only_query` do not run in the session, so
+  they do not see the transaction's uncommitted rows.
+
+Requests without `manual_commit` behave as before, and a host that does not
+know the capability never sends it.
+
+### Table copy
+
+`read_rows` (read) and `insert_records` (write) are the lossless copy path for
+host-driven table-to-table copy (issue #207), declared via the `table_copy`
+capability. The host gates its Transfer feature on that capability and calls
+`read_rows` instead of `execute_query` when it needs a copy-grade read, and
+`insert_records` to write rows back to a PostgreSQL target.
+
+`execute_query` formats values for display — it truncates `bytea` to a 10 KB
+preview, drops fractional seconds on `time`/`timestamp`, and drops both the
+fractional seconds and the timezone offset on `timestamptz`. A copy built on that
+format cannot meet the "reject any lossy conversion" rule the table transfer was
+reviewed against.
+
+`read_rows` does not decode values itself where PostgreSQL's text form is the
+contract (issue #225). It runs `prepare` on the query for the column metadata,
+then selects every column that is not a native JSON type through `::text`, so
+the value is exactly what the server's own output function prints:
+
+- native, decoded from the binary wire format: `bool`, `int2`/`int4`/`int8`,
+  `oid` (JSON numbers/booleans), `text`/`varchar`/`bpchar`/`name`, `uuid`
+  (strings), `float4`/`float8` (numbers, with `NaN` and `±Infinity` as the
+  strings `"NaN"`, `"Infinity"`, `"-Infinity"`), and `bytea` (base64 in full,
+  not the 10 KB preview)
+- `money` as `::numeric::text` (`"123.45"`, not a locale-formatted amount)
+- everything else as `::text`: `numeric`, dates and times (full fractional
+  seconds, BC values as `"0043-03-15 BC"`, `infinity`), `timestamptz` in UTC
+  (`"2026-11-29 13:45:30.345678+00"`), `interval`, `json`/`jsonb`
+  (exact text, so `1e400`, wide numbers and `json` duplicate keys survive),
+  enums, `inet`, and arrays, ranges, multiranges and composites as PostgreSQL
+  text (`"{{1,2},{3,4}}"`, `"[2:3]={1,2}"`, `"[1,5)"`, `"(1,2)"`) — not JSON
+  arrays or objects
+- the PostgreSQL type name and OID per column, so the host can plan the
+  conversion; also returned for a result with zero rows
+
+The read transaction sets `DateStyle = 'ISO, MDY'`, `IntervalStyle =
+'postgres'`, `extra_float_digits = 3`, `bytea_output = 'hex'` and `TimeZone =
+'UTC'` with `SET LOCAL`, so the text does not depend on the connection's
+startup script (`lc_monetary` is not pinned: `money[]` keeps the server's
+locale form), and always ends with `ROLLBACK`, so a query that changes a
+setting with `set_config(…, false)` cannot leak it into the pooled connection.
+Behind a transaction pooler (`pooler_mode = "transaction"`) the read runs on a
+one-shot connection and starts with `DEALLOCATE ALL`, like `execute_query`.
+
+With a `session_id`, the first page opens a `BEGIN ISOLATION LEVEL REPEATABLE
+READ READ ONLY` transaction on a pinned connection; subsequent pages reuse
+that connection and its snapshot, so rows are not skipped or repeated when the
+source table changes between pages. Release the snapshot with `release_session`
+(ROLLBACK). Without a `session_id`, the read is one-shot and not a snapshot,
+and returns at most `limit` rows (no byte budget). `limit` defaults to 1000
+and is clamped to 1..`MAX_PAGE_SIZE`; a negative or non-integer `limit` is
+rejected with `-32602` instead of falling back to the default.
+
+With a `session_id`, a single response is bounded by a 16 MB byte budget
+(`MAX_RESPONSE_BYTES`): a page is fetched from the cursor in one `FETCH
+FORWARD` and rows are accumulated until adding the next would exceed the
+budget, at which point the over-budget row and the rest are rewound (`MOVE
+BACKWARD`) for the next page and
+`has_more` reports `true`. A single row larger than the budget still goes
+out as its own response — at least one row is always returned. The budget
+keeps a page of large `bytea` values from producing a response larger than
+either side should hold in memory; it applies to the cursor path only, not
+the one-shot path. The host should loop on `has_more` alone (not on
+`rows.len() < limit`), since a page can be short by design when the budget
+is hit.
+
+`insert_records` is the batch typed insert for the write side. It takes a
+`table`, an optional `schema`, and a `rows` array of `{column: value, ...}`
+objects (the host builds them from a `read_rows` result set). It reuses the
+type-aware `bind_pg_value` cascade with column types discovered once per batch,
+in one transaction on a one-shot connection (`BEGIN` → chunked `INSERT`s →
+`COMMIT`, `ROLLBACK` on any error), so a batch that fails writes none of its
+rows. The column list is derived from the first row's keys; every row must have
+the same keys (a row missing a column is an error, not a silent NULL). The
+`BLOB:...:base64` format from `read_rows` round-trips through
+`bind_pg_value`'s `decode_blob_wire_format`, so a PG→PG copy preserves every
+value — `bytea`, full-precision timestamps, `numeric`, etc.
+
+A value that no earlier step of the cascade recognizes (an array with explicit
+lower bounds, a composite, a range, hstore text, …) is bound as text and cast
+to the column's schema-qualified type, `CAST($N AS public.point2d)`, so the
+text `read_rows` returns for it is parsed by the target's own input function.
+A known text column takes its value as is: no shape-based guess (a UUID-shaped
+hash, a JSON-array-shaped string, `POINT(…)`, `ST_…(…)`) applies to it. A
+`bytea` column takes only the `BLOB:` wire format; any other string is an
+error. A `jsonb[]` array may contain JSON objects; each one is written as its
+JSON text.
+
 ## Building from Source
 
 ### Prerequisites
@@ -424,7 +555,10 @@ CI posts a comment on the PR suggesting the next tag/version based on the
 title's type and the `prerelease:*` label — informational only, nothing is
 tagged or released automatically (yet). The suggestion updates (and marks
 the previous suggestion as outdated) only when the underlying
-classification actually changes, not on every edit to the title text.
+classification actually changes, not on every edit to the title text. The
+suggestion is computed on `pull_request` and the comment is posted by a
+separate `workflow_run` workflow, so it also works on fork PRs without
+`pull_request_target`, which GitHub blocks by default on public repositories.
 
 ### Tech Stack
 

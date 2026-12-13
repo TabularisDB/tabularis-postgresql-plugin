@@ -256,20 +256,41 @@ pub async fn query_typed(
         .map_err(|e| format_pg_error(&e))
 }
 
+/// Per-column type info returned by [`get_column_types_map`]: the resolved
+/// type name (same value the old `HashMap<String, String>` carried) plus the
+/// `character_maximum_length` for fixed-length character/bit types, needed
+/// to construct the correct `bit(n)` CAST in binding (#222).
+#[derive(Clone, Debug, Default)]
+pub struct ColumnTypeInfo {
+    pub type_name: String,
+    pub char_max_len: Option<i64>,
+    /// Schema-qualified, quoted type name without a typmod (e.g.
+    /// `pg_catalog._int4`, `public.point2d`), from `format('%I.%I')` so it is
+    /// safe to splice into `CAST($N AS …)`. Binding's last resort for a type
+    /// with no text→type assignment cast (#225).
+    pub qualified_type: Option<String>,
+}
+
 /// Fetch data types for every column in a table as a name -> type map.
 /// Used by insert to resolve type-aware binding for all columns in one query.
+/// Also fetches `character_maximum_length` (needed for `bit(n)` CAST in
+/// binding -- #222); the length is `None` for columns without a fixed
+/// character length.
 pub async fn get_column_types_map(
     params: &ConnectionParams,
     table: &str,
     schema: &str,
-) -> Result<std::collections::HashMap<String, String>, String> {
+) -> Result<std::collections::HashMap<String, ColumnTypeInfo>, String> {
     let query = r#"
         SELECT
             column_name,
             CASE
                 WHEN data_type = 'USER-DEFINED' THEN udt_name
+                WHEN data_type = 'ARRAY' THEN udt_name
                 ELSE data_type
-            END AS resolved_type
+            END AS resolved_type,
+            character_maximum_length,
+            format('%I.%I', udt_schema, udt_name) AS qualified_type
         FROM information_schema.columns
         WHERE table_schema = $1 AND table_name = $2
     "#;
@@ -279,7 +300,20 @@ pub async fn get_column_types_map(
         .filter_map(|r| {
             let name: String = r.try_get("column_name").ok()?;
             let ty: String = r.try_get("resolved_type").ok()?;
-            Some((name, ty))
+            let char_max_len: Option<i64> = r
+                .try_get::<_, Option<i32>>("character_maximum_length")
+                .ok()
+                .flatten()
+                .map(|v| v as i64);
+            let qualified_type: Option<String> = r.try_get("qualified_type").ok();
+            Some((
+                name,
+                ColumnTypeInfo {
+                    type_name: ty,
+                    char_max_len,
+                    qualified_type,
+                },
+            ))
         })
         .collect())
 }
@@ -1189,7 +1223,7 @@ fn resolve_ssl_mode(ssl_mode: Option<&str>) -> Option<SslMode> {
 
 /// Install the process-wide default `CryptoProvider` exactly once, before
 /// any code path builds a `rustls::ClientConfig`. In rustls 0.23, enabling
-/// the `ring` feature does NOT auto-install a default provider — the first
+/// the `aws_lc_rs` feature does NOT auto-install a default provider — the first
 /// call to `ClientConfig::builder()` (or `WebPkiServerVerifier::builder()`,
 /// or `with_platform_verifier()`) panics with "no process-level
 /// CryptoProvider available" unless something installed one first.
@@ -1207,7 +1241,7 @@ fn ensure_rustls_crypto_provider() {
     use std::sync::Once;
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -1365,7 +1399,7 @@ impl VerifyCaCertVerifier {
         let provider = match rustls::crypto::CryptoProvider::get_default() {
             Some(provider) => provider.clone(),
             None => {
-                let provider = rustls::crypto::ring::default_provider();
+                let provider = rustls::crypto::aws_lc_rs::default_provider();
                 let supported = provider.signature_verification_algorithms;
                 // Ignore the error from losing an install race — another
                 // caller's install still leaves a usable default installed.
@@ -1446,7 +1480,7 @@ impl NoCertVerifier {
         let provider = match rustls::crypto::CryptoProvider::get_default() {
             Some(provider) => provider.clone(),
             None => {
-                let provider = rustls::crypto::ring::default_provider();
+                let provider = rustls::crypto::aws_lc_rs::default_provider();
                 let supported = provider.signature_verification_algorithms;
                 // Ignore the error from losing an install race — another
                 // caller's install still leaves a usable default installed.

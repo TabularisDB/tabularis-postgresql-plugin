@@ -1,9 +1,168 @@
 # Changelog
 
-## [Unreleased]
+## [1.0.0-rc.17] — 2026-12-11
+
+### Fixed
+
+- TLS connections to a server that only accepts the post-quantum
+  `X25519MLKEM768` key exchange, such as an AWS RDS instance configured to
+  enforce it, failed in every `ssl_mode` with `error performing TLS handshake`
+  (#237, #238). The plugin now uses rustls's aws-lc-rs crypto provider instead
+  of ring, which has no post-quantum key exchange. TLS 1.3 connections offer
+  `X25519MLKEM768` first and fall back to classical key exchange for servers
+  that do not support it. The release binary is about 40% larger.
+
+### Changed
+
+- A connection with no database name, in the `database` field or the
+  connection string, now connects to the database named after the user, as
+  libpq does. It previously failed with `configuration property "dbname" not
+  found` (deadpool-postgres 0.15, #236). An empty database name is still
+  rejected.
+
+### Security
+
+- Update serde_json to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659 (#230, #231, #232).
+
+### Dependencies
+
+- rustls 0.23.46 → 0.23.48 (#238), deadpool-postgres 0.14.2 → 0.15.0 (#236),
+  sha2 0.11.1 → 0.11.3 (#234).
+
+### Tests
+
+- Regression coverage for #237 (#239): a unit test that the installed crypto
+  provider offers `X25519MLKEM768`, and a live test against a PostgreSQL 18
+  server that only accepts it (`ro-pq-tls` in `tests/podman/env.sh`).
+
+## [1.0.0-rc.16] — 2026-12-03
 
 ### Added
 
+- Manual commit mode (#219) and the `manual_commit` capability: with
+  `manual_commit` on `execute_query`/`execute_query_batch`, the plugin sends
+  `BEGIN` before a session's first statement and keeps the connection pinned
+  until the new `commit_session` or `rollback_session` RPC ends the
+  transaction. `get_session_state` reports whether a session holds one. A
+  connection whose `COMMIT`/`ROLLBACK` failed is closed instead of returning to
+  the pool. Inert until the host sends `manual_commit` (tabularis#1752).
+
+### Changed
+
+- `read_rows` reads every column that is not a native JSON type as the
+  server's own `::text` output instead of decoding PostgreSQL's binary format
+  in the plugin (#225, #227). Native types are unchanged: `bool`,
+  `int2`/`int4`/`int8`, `oid`, `float4`/`float8` (`NaN`/`±Infinity` as
+  strings), `bytea` (full base64), `text`/`varchar`/`bpchar`/`name`, `uuid`.
+  `money` reads as `::numeric::text` (`"123.45"`). Contract changes:
+  - arrays, ranges, multiranges and composites are PostgreSQL text strings
+    (`"{{1,2},{3,4}}"`, `"[2:3]={1,2}"`, `"(1,2)"`), not JSON arrays or objects;
+  - `timestamptz` is read in UTC with a `+00` offset (was `+00:00`);
+  - `interval` follows `IntervalStyle = postgres` (`14 months` reads
+    `1 year 2 mons`);
+  - `json`/`jsonb` is the server's exact text, so `1e400`, wide numbers and
+    `json` duplicate keys survive;
+  - hstore reads as its text form (`"a"=>"1"`), not a JSON object;
+  - a zero-row result now reports its `columns`.
+
+  The read pins `DateStyle`, `IntervalStyle`, `extra_float_digits`,
+  `bytea_output` and `TimeZone` with `SET LOCAL`, so a connection's startup
+  script does not change the text. The binary lossless decoders (`PgNumeric`,
+  the full-precision temporal decoders, `PgIntervalText`, `PgMoneyText`, the
+  lossless array decoder) are removed.
+- `insert_records`, `insert_record` and `update_record` cast a value that no
+  earlier binding step recognizes to the column's schema-qualified type
+  (`CAST($N AS public.point2d)`), so composites, arrays with lower bounds,
+  user-defined ranges and hstore text write back. `jsonb[]` arrays may
+  contain JSON objects (#225, #227).
+
+### Fixed
+
+- `read_rows`: multi-dimensional arrays, array lower bounds, `1e400` and
+  wide jsonb numbers, `json` duplicate keys, `tstzrange` offsets and
+  `interval` normalization now match the server (#225, #227). These were
+  silent `null`s or changed values.
+- `read_rows` one-shot reads always end with `ROLLBACK`, so a query that sets
+  a session setting (`set_config(…, false)`) can no longer leak it into the
+  pooled connection (#225).
+- `read_rows` behind a transaction pooler runs on a one-shot connection and
+  starts with `DEALLOCATE ALL`, so describing the query cannot fail with
+  `42P05 prepared statement "sN" already exists` (#227).
+- `read_rows` accepts a statement ending in a `-- comment`, a block comment
+  or `;` on the session path (`select 1 -- c\n`) (#225).
+- `read_rows` rejects a negative or non-integer `limit` with `-32602` instead
+  of using the default of 1000 (#225).
+- A text-family column keeps its value as is: a JSON-array-shaped string
+  (`[1,2,3]`), a UUID-shaped hash, `POINT(…)` or `ST_…(…)` is no longer
+  rewritten into an array, a uuid, a geometry or raw SQL (#227).
+- A `bytea` column accepts only the `BLOB:` wire format. Any other string,
+  such as an unresolved `BLOB_FILE_REF:` or corrupt base64, is an error (#227).
+- The `read_rows` cursor no longer over-rewinds on a full batch, which
+  duplicated rows across pages (#220, #221).
+- `read_rows` returns `NaN`/`Infinity`, date/timestamp `infinity`,
+  `24:00:00` and JSON `null` instead of SQL `null`, and `money` as decimal
+  text instead of integer cents (#220, #221).
+- `insert_records` casts types that have no text assignment cast (`inet`,
+  `cidr`, `macaddr`, `xml`, `bit`, `tsvector`, geometric and range types),
+  writes JSON strings into `json`/`jsonb`, uses the column length for
+  `bit(n)`, and decodes the `BLOB:` format only for `bytea` columns (#220,
+  #221, #222, #223).
+- A session cursor rejects a different query under the same `session_id`
+  instead of returning the old cursor's rows (#220, #221).
+- `get_columns`: `is_generated` for stored generated and `ALWAYS` identity
+  columns (not `BY DEFAULT` identity, which accepts values — #224, #226),
+  `datetime_precision`, `full_type`, domain base types, and materialized
+  view columns (#220, #221).
+- Binding errors no longer echo row values (#220, #221).
+
+### Known limitations
+
+- `money[]`, and `money` inside a composite, read in the server's locale
+  form (`{"$1,234.50"}`): only a scalar `money` column is read as
+  `::numeric::text`. Copying such a value to a server with a different
+  `lc_monetary` can misparse or fail.
+- A user-defined composite named like a built-in type (`myschema.date`,
+  `myschema.box`) is cast to the built-in type on insert, so the write
+  fails (`column … is of type myschema.date but expression is of type
+  date`). Pre-existing.
+
+## [1.0.0-rc.15] — 2026-12-02
+
+### Added
+
+- `read_rows` RPC, `insert_records` RPC, and the `table_copy` capability
+  (#207): a lossless table-to-table copy path. `read_rows` returns
+  full-precision values — `timestamp(6)`/`time` keep fractional seconds,
+  `timestamptz` keeps the `+00:00` UTC offset, and `bytea` is base64-encoded in
+  full (not the 10 KB preview) — plus the PostgreSQL type name and OID per
+  column so the host can plan the conversion. With a `session_id`, the first
+  page opens a `REPEATABLE READ READ ONLY` transaction on a pinned connection
+  that subsequent pages reuse, so rows are not skipped or repeated when the
+  source table changes mid-copy; release with `release_session`. `insert_records`
+  is the batch typed insert for the write side: it reuses the `bind_pg_value`
+  typed cascade with column types discovered once per batch, in one transaction
+  on a one-shot connection (`BEGIN`/`COMMIT`/`ROLLBACK`), so a batch that fails
+  writes none of its rows. The `BLOB:...:base64` format from `read_rows`
+  round-trips through `bind_pg_value`'s `decode_blob_wire_format`, so a PG→PG
+  copy preserves every value. The host gates the Transfer feature on the
+  `table_copy` capability (companion to the tabularis host change,
+  tabularis#1625). Arrays, ranges, and composites of temporals stay lossy in
+  this PR (documented limitation; the copy acceptance criteria are scalar
+  columns).
+- `read_rows` session-pinned cursor paging (#214, #216): with a `session_id`,
+  the read DECLAREs a `SCROLL` server-side cursor and FETCHes per page — linear,
+  one stable order, no `LIMIT/OFFSET` re-read. A retried `page=1` reuses the
+  cursor (keyed off the pinned connection, not the page number). The cursor
+  lives and dies with the pinned `REPEATABLE READ` transaction; `release_session`
+  (ROLLBACK) drops it.
+- `insert_records` `on_conflict: "skip"` (#214, #216): optional `on_conflict`
+  param (`"fail"` default, `"skip"` → `ON CONFLICT DO NOTHING`). Response reports
+  `{ affected_rows, skipped }`.
+- `get_columns`, `get_view_columns`, `get_materialized_view_columns`, and the
+  batch fetch now return `type` (`pg_type.typname` — the short internal name
+  matching `read_rows`' `Type::name()`) and `oid` (#214, #216), so the host can
+  plan the conversion with one type vocabulary.
 - `execute_read_only_query` and the `read_only_queries` capability (#202):
   protected read-only queries. Each call runs as `BEGIN READ ONLY`, the query,
   `ROLLBACK`, so PostgreSQL itself refuses `INSERT`, `UPDATE`, `DELETE`, DDL and
@@ -70,6 +229,56 @@
 
 ### Fixed
 
+- Wide `NUMERIC`/`DECIMAL` values and `NaN` no longer silently decode to `null`
+  on the `read_rows` lossless path (#214, #216). A new `PgNumeric` `FromSql`
+  decodes the base-10000 wire bytes directly, reproducing PG16's
+  `numeric_out`/`get_str_from_var` — values over 29 significant digits and
+  `NaN`/`Infinity` survive. The write side (`bind_pg_numeric_string`) always
+  binds via `TEXT`+`CAST($N AS numeric)`, not `Decimal::parse` (which silently
+  rounds high-scale values to 28 significant digits).
+- A `read_rows` session-cursor response is now bounded by a 16 MB byte budget
+  (`MAX_RESPONSE_BYTES`) so a table with large `bytea` values can be copied
+  without exhausting memory (#215, #217). The cursor DECLAREs `SCROLL` and
+  FETCHes in a batch; when the byte budget is hit, the over-budget rows are
+  rewound with `MOVE BACKWARD` (via `query_typed`, extended protocol) so the
+  next page re-fetches them — no data loss, no host change. A single row
+  larger than the budget still goes out as its own response (always at least
+  one row). The one-shot path (no `session_id`) is unchanged: at most `limit`
+  rows, no byte budget. `limit` is capped at `MAX_PAGE_SIZE = 100,000` to
+  prevent runaway round-trips on small-row tables.
+- Data-modifying CTE statements (`WITH ... INSERT/UPDATE/DELETE ...`) no
+  longer get SQL pagination appended (#212). A `WITH ... INSERT ... RETURNING`
+  with a `limit` param got `LIMIT` appended after `RETURNING`, causing a syntax
+  error; a `WITH changed AS (UPDATE ... RETURNING ...) SELECT ...` re-executed
+  the update on every page, doubling writes. The plugin now parses the CTE
+  structure and pages only read-only CTEs (every body and the outer command are
+  `SELECT`/`VALUES`/`TABLE`). Data-modifying CTEs and unparseable statements
+  fall back to client-side row capping with `pagination: null`.
+- `DATE`, `TIMESTAMP` and `TIMESTAMPTZ` values beyond year 9999 no longer decode
+  to `null` (#200). The interim `jiff` port (RUSTSEC-2026-0543) bounded years to
+  ±9999, so valid PostgreSQL dates up to ~5.88M AD (DATE) / ~294276 AD
+  (TIMESTAMP) silently became `null` where the old `chrono` path produced a
+  formatted string, and BC dates with 1-3 digit years padded as `-050` where
+  chrono padded to `-0050`. The four temporal types now decode via custom
+  `FromSql` impls that read the raw wire bytes and format with chrono-matching
+  output over the full PostgreSQL range: `%Y` puts the sign outside the 4-digit
+  field (`-0050`, `+10000`), Howard Hinnant's `civil_from_days` algorithm
+  covers 4713 BC to ~5.88M AD, and infinity sentinels (`i32::MAX`/`i64::MAX`/
+  `MIN`) decode to `null` as the old `chrono` path did. The `jiff` dependency
+  is removed entirely (no calendar-library dependency remains).
+  clause was appended to the end of the text, so after a trailing `-- note` it
+  sat inside the comment, PostgreSQL ignored it, and every page returned the
+  first rows with `has_more` still true: an export of such a query repeated
+  the first page until cancelled. Pagination now reads the query with a lexer
+  that knows `--` and nested `/* */` comments, strings (including `E'..'`),
+  quoted identifiers and dollar quotes, and treats every non-ASCII character
+  as part of a name, as PostgreSQL does. Comments after the code move after
+  the paging clause. When a line comment sits before the user's own
+  `LIMIT`/`OFFSET`, the clause starts on a new line so the comment cannot
+  swallow it. That trailing `LIMIT`/`OFFSET` is found even when a comment
+  follows it, and `LIMIT +5` (a signed number) is still read. A `LIMIT ALL`,
+  `FETCH FIRST`, or `OFFSET` written before `LIMIT` is still not understood
+  and PostgreSQL rejects the doubled clause, as before.
 - A very large `limit` or `page` no longer breaks a paginated query. The page
   size plus one and the page offset were computed in 32 bits: a debug build
   panicked and left the request unanswered, and a release build wrapped to

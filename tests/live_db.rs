@@ -153,8 +153,8 @@ impl Plugin {
         }
     }
 
-    /// Send one JSON-RPC request and return its parsed response.
-    fn call(&mut self, method: &str, params: Value) -> Value {
+    /// Send one JSON-RPC request without waiting for its response.
+    fn send(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let request = json!({
@@ -169,13 +169,22 @@ impl Plugin {
             .write_all(line.as_bytes())
             .expect("write to plugin stdin");
         self.stdin.flush().expect("flush plugin stdin");
+        id
+    }
 
+    /// Read the next response the plugin wrote.
+    fn read(&mut self) -> Value {
         let mut response_line = String::new();
         self.stdout
             .read_line(&mut response_line)
             .expect("read from plugin stdout");
-        let response: Value =
-            serde_json::from_str(response_line.trim()).expect("parse JSON-RPC response");
+        serde_json::from_str(response_line.trim()).expect("parse JSON-RPC response")
+    }
+
+    /// Send one JSON-RPC request and return its parsed response.
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        let response = self.read();
         assert_eq!(
             response.get("id").and_then(Value::as_u64),
             Some(id),
@@ -204,6 +213,88 @@ impl Drop for Plugin {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn a_release_sent_after_a_manual_commit_query_runs_after_it() {
+    let mut plugin = Plugin::spawn();
+    let session = format!("live-order-{}", uuid::Uuid::new_v4().simple());
+    // Sent back to back: the release must not reach the session first, or
+    // the query would pin a transaction nobody releases.
+    let query = plugin.send(
+        "execute_query",
+        json!({"params": conn_params(), "query": "SELECT pg_sleep(0.5)",
+            "session_id": session, "manual_commit": true}),
+    );
+    let release = plugin.send("release_session", json!({"session_id": session}));
+
+    let first = plugin.read();
+    let second = plugin.read();
+
+    assert_eq!(first["id"].as_u64(), Some(query), "the query answers first");
+    assert_eq!(first["result"]["in_transaction"], json!(true));
+    assert_eq!(second["id"].as_u64(), Some(release));
+    let state = plugin.call_ok("get_session_state", json!({"session_id": session}));
+    assert_eq!(state["in_transaction"], json!(false), "nothing left pinned");
+}
+
+#[test]
+fn cte_pagination_preserves_writes_and_pages_reads() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let mut run = |query: &str, page: u32| {
+        let reply = plugin.call_ok(
+            "execute_query",
+            json!({"params": params, "session_id": "cte-pages", "query": query, "limit": 1, "page": page}),
+        );
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["result"].clone()
+    };
+    run("BEGIN", 1);
+    run(
+        "CREATE TEMP TABLE cte_items (id int PRIMARY KEY, hits int DEFAULT 0)",
+        1,
+    );
+    let inserted = run(
+        "WITH src(id) AS (VALUES (1), (2)) INSERT INTO cte_items (id) SELECT id FROM src
+         ON CONFLICT DO NOTHING RETURNING id",
+        1,
+    );
+    assert_eq!(inserted["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(inserted["truncated"], true);
+    assert_eq!(inserted.get("pagination"), Some(&Value::Null));
+
+    for sql in [
+        "WITH src AS (TABLE cte_items) SELECT id FROM src ORDER BY id",
+        "WITH src AS (SELECT id AS into FROM cte_items) SELECT src.into FROM src ORDER BY src.into",
+        r#"WITH U&"s\0072c"(u&"i!0064" UESCAPE '!') AS (SELECT id FROM cte_items) SELECT id FROM src ORDER BY id"#,
+    ] {
+        let second = run(sql, 2);
+        assert_eq!(second["rows"], json!([[2]]), "{sql}");
+        assert_eq!(second["pagination"]["page"], 2);
+    }
+
+    let copied = run(
+        "WITH src AS (TABLE cte_items) SELECT id AS into INTO TEMP cte_copy FROM src",
+        1,
+    );
+    assert_eq!(copied.get("pagination"), Some(&Value::Null));
+    assert_eq!(
+        run("SELECT count(*) FROM cte_copy", 1)["rows"],
+        json!([[2]])
+    );
+
+    let changed = run(
+        "WITH changed AS (UPDATE cte_items SET hits = hits + 1 RETURNING id)
+         SELECT id FROM changed ORDER BY id",
+        1,
+    );
+    assert_eq!(changed["rows"], json!([[1]]));
+    assert_eq!(changed["truncated"], true);
+    assert_eq!(changed.get("pagination"), Some(&Value::Null));
+    let stored = run("SELECT count(*), min(hits), max(hits) FROM cte_items", 1);
+    assert_eq!(stored["rows"], json!([[2, 1, 1]]));
+    run("ROLLBACK", 1);
 }
 
 #[test]

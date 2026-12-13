@@ -1,6 +1,8 @@
 //! Value binding for INSERT/UPDATE — converts JSON values into SQL fragments
-//! and typed bind parameters, matching the built-in driver's binding cascade
-//! exactly (`src-tauri/src/drivers/postgres/binding.rs`).
+//! and typed bind parameters. Ported from the built-in driver's binding
+//! cascade (`src-tauri/src/drivers/postgres/binding.rs`); since #225 it also
+//! casts unrecognized values to the column's own type and keeps text columns'
+//! values as is, where the built-in guessed from the value's shape.
 //!
 //! Why the explicit `Type` matters: `tokio-postgres`'s `prepare_typed` lets
 //! the caller pin a placeholder's wire type instead of letting the server
@@ -11,7 +13,6 @@
 //! in the SQL text and pin the placeholder's `Type` to `TEXT` so tokio-postgres
 //! doesn't fight the CAST.
 
-use rust_decimal::Decimal;
 use serde_json::Value;
 use std::collections::HashMap;
 use tokio_postgres::types::{Kind, ToSql, Type};
@@ -50,6 +51,17 @@ pub struct BindOptions<'a> {
     /// OID and varies per installation. `None` when the column isn't
     /// hstore, or resolution failed (surfaced as an error at bind time).
     pub hstore_oid: Option<u32>,
+    /// `character_maximum_length` of the target column, used to construct the
+    /// correct `bit(n)` / `varbit(n)` CAST when the column type is `bit` or
+    /// `varbit` and the value needs an explicit cast (#222). `None` when the
+    /// column isn't a fixed-length bit type or the length wasn't discovered.
+    pub char_max_len: Option<i64>,
+    /// Schema-qualified, already-quoted type of the target column (see
+    /// `client::ColumnTypeInfo::qualified_type`). When a string value reaches
+    /// the end of the cascade for a column whose type takes no text assignment
+    /// (a composite, `jsonb[]`, a domain over one), it is bound as
+    /// `CAST($N AS <cast_type>)` so the type's input function parses it (#225).
+    pub cast_type: Option<&'a str>,
 }
 
 const USE_DEFAULT_SENTINEL: &str = "__USE_DEFAULT__";
@@ -59,6 +71,99 @@ const USE_DEFAULT_SENTINEL: &str = "__USE_DEFAULT__";
 fn extract_base_type(column_type: &str) -> String {
     let base = column_type.split('(').next().unwrap_or(column_type);
     base.trim().to_uppercase()
+}
+
+/// Returns the PostgreSQL type name for an explicit CAST, or `None` if the
+/// type has a text→type assignment cast (and needs no CAST). Types without
+/// a text→type assignment cast (inet, cidr, xml, etc.) fail when bound as
+/// plain TEXT; wrapping in `CAST($N AS <type>)` lets PostgreSQL parse the
+/// text input function (#220 item 4).
+///
+/// Also handles array types whose `base_type` is the `udt_name` with a
+/// leading `_` (e.g. `_INET` for `inet[]`, `_TSTZRANGE` for `tstzrange[]`):
+/// the element type is extracted and `[]` is appended.
+fn type_needing_explicit_cast(base_type: &str) -> Option<&'static str> {
+    // Array types: udt_name starts with `_` (e.g. `_inet`, `_int4range`).
+    // The element type follows the underscore. Strip the `_`, uppercase, and
+    // map to the SQL type name. If the element type itself needs an explicit
+    // cast, the array needs one too.
+    if let Some(elem) = base_type.strip_prefix('_') {
+        let elem_upper = elem.to_uppercase();
+        if let Some(cast) = type_needing_explicit_cast(&elem_upper) {
+            // Return a static `[]`-suffixed name. We can't construct this at
+            // compile time for arbitrary types, so we handle the common ones
+            // and fall back to None for unknowns.
+            return array_cast_type(cast);
+        }
+        return None;
+    }
+    scalar_type_needing_explicit_cast(base_type)
+}
+
+/// Maps a scalar CAST type name to its array form (e.g. `"inet"` → `"inet[]"`).
+fn array_cast_type(element_cast: &str) -> Option<&'static str> {
+    match element_cast {
+        "inet" => Some("inet[]"),
+        "cidr" => Some("cidr[]"),
+        "macaddr" => Some("macaddr[]"),
+        "macaddr8" => Some("macaddr8[]"),
+        "xml" => Some("xml[]"),
+        "bit" => Some("bit[]"),
+        "varbit" => Some("varbit[]"),
+        "tsvector" => Some("tsvector[]"),
+        "tsquery" => Some("tsquery[]"),
+        "refcursor" => Some("refcursor[]"),
+        "pg_lsn" => Some("pg_lsn[]"),
+        "jsonpath" => Some("jsonpath[]"),
+        "money" => Some("money[]"),
+        "point" => Some("point[]"),
+        "path" => Some("path[]"),
+        "lseg" => Some("lseg[]"),
+        "box" => Some("box[]"),
+        "polygon" => Some("polygon[]"),
+        "circle" => Some("circle[]"),
+        "line" => Some("line[]"),
+        "int4range" => Some("int4range[]"),
+        "int8range" => Some("int8range[]"),
+        "numrange" => Some("numrange[]"),
+        "tsrange" => Some("tsrange[]"),
+        "tstzrange" => Some("tstzrange[]"),
+        "daterange" => Some("daterange[]"),
+        _ => None,
+    }
+}
+
+/// Scalar types that have no text→type assignment cast in PostgreSQL.
+fn scalar_type_needing_explicit_cast(base_type: &str) -> Option<&'static str> {
+    match base_type {
+        "INET" => Some("inet"),
+        "CIDR" => Some("cidr"),
+        "MACADDR" => Some("macaddr"),
+        "MACADDR8" => Some("macaddr8"),
+        "XML" => Some("xml"),
+        "BIT" => Some("bit"),
+        "VARBIT" | "BIT VARYING" => Some("varbit"),
+        "TSVECTOR" => Some("tsvector"),
+        "TSQUERY" => Some("tsquery"),
+        "REFCURSOR" => Some("refcursor"),
+        "PG_LSN" => Some("pg_lsn"),
+        "JSONPATH" => Some("jsonpath"),
+        "MONEY" => Some("money"),
+        "POINT" => Some("point"),
+        "PATH" => Some("path"),
+        "LSEG" => Some("lseg"),
+        "BOX" => Some("box"),
+        "POLYGON" => Some("polygon"),
+        "CIRCLE" => Some("circle"),
+        "LINE" => Some("line"),
+        "INT4RANGE" => Some("int4range"),
+        "INT8RANGE" => Some("int8range"),
+        "NUMRANGE" => Some("numrange"),
+        "TSRANGE" => Some("tsrange"),
+        "TSTZRANGE" => Some("tstzrange"),
+        "DATERANGE" => Some("daterange"),
+        _ => None,
+    }
 }
 
 /// Bind a JSON value to a SQL fragment + optional typed parameter.
@@ -72,7 +177,7 @@ pub fn bind_pg_value(
     // hstore column — bind before the JSON/JSONB check below, since a JSON
     // object destined for hstore must NOT go through the JSON ToSql path.
     if options.column_type == Some("hstore") {
-        return bind_pg_hstore(value, placeholder_idx, options.hstore_oid);
+        return bind_pg_hstore(value, placeholder_idx, options);
     }
 
     // JSON/JSONB columns receiving a native JSON value (object/array/number/bool)
@@ -105,10 +210,17 @@ pub fn bind_pg_value(
         }),
         Value::Array(arr) => {
             let literal = json_array_to_pg_literal(&arr)?;
-            Ok(BoundValue {
-                sql: literal,
-                param: None,
-            })
+            let sql = if let Some(bt) = base_type.as_deref() {
+                if let Some(elem) = bt.strip_prefix('_') {
+                    let cast_type = format!("{}[]", elem.to_lowercase());
+                    format!("CAST({literal} AS {cast_type})")
+                } else {
+                    literal
+                }
+            } else {
+                literal
+            };
+            Ok(BoundValue { sql, param: None })
         }
         Value::Object(_) => Err("Cannot bind a JSON object to a non-JSON column".to_string()),
     }
@@ -119,10 +231,14 @@ pub fn bind_pg_value(
 /// Requires the real OID of the `hstore` type in this database (extension-defined,
 /// not a well-known Postgres OID) so the placeholder's `Type` pins it correctly.
 /// Ported from `tabularis#427`'s `bind_pg_hstore`.
+///
+/// A string that is not a JSON object is hstore's own text form (`"a"=>"1"`,
+/// what `read_rows` returns): it is cast to the column's type when that is
+/// known (#225).
 fn bind_pg_hstore(
     value: Value,
     placeholder_idx: usize,
-    hstore_oid: Option<u32>,
+    options: &BindOptions,
 ) -> Result<BoundValue, String> {
     let map = match value {
         Value::Null => {
@@ -136,13 +252,19 @@ fn bind_pg_hstore(
         // The grid's plain-text cell editor doesn't yet know about hstore, so it
         // may round-trip the value as a JSON-encoded string rather than an
         // object. Accept that shape here so editing still works.
-        Value::String(s) => match serde_json::from_str::<Value>(&s) {
-            Ok(Value::Object(map)) => map,
+        Value::String(s) => match (serde_json::from_str::<Value>(&s), options.cast_type) {
+            (Ok(Value::Object(map)), _) => map,
+            (_, Some(cast_type)) => {
+                return Ok(BoundValue {
+                    sql: format!("CAST(${placeholder_idx} AS {cast_type})"),
+                    param: Some((Box::new(s), Type::TEXT)),
+                });
+            }
             _ => {
-                return Err(format!(
-                    "hstore column requires a JSON object value, got a string that is not valid JSON: {:?}",
-                    s
-                ));
+                return Err(
+                    "hstore column requires a JSON object value, got a string that is not valid JSON"
+                        .to_string(),
+                );
             }
         },
         other => {
@@ -153,7 +275,7 @@ fn bind_pg_hstore(
         }
     };
 
-    let oid = hstore_oid.ok_or_else(|| {
+    let oid = options.hstore_oid.ok_or_else(|| {
         "Could not resolve the hstore type OID; is the hstore extension installed?".to_string()
     })?;
     let hmap = hstore_map_from_json_object(map)?;
@@ -181,10 +303,10 @@ fn hstore_map_from_json_object(
         let val = match v {
             Value::String(s) => Some(s),
             Value::Null => None,
-            other => {
+            _ => {
                 return Err(format!(
-                    "hstore value for key '{}' must be a string or null, got {:?}",
-                    k, other
+                    "hstore value for key '{}' must be a string or null",
+                    k
                 ));
             }
         };
@@ -233,14 +355,75 @@ fn bind_pg_string(
         }
     }
 
-    // 3. Blob wire format — must run before the boolean/numeric heuristics
-    // below, since a base64 blob string could otherwise look like a
-    // plausible (if garbage) numeric/boolean value for a mistyped column.
-    if let Some(bytes) = decode_blob_wire_format(s) {
-        return Ok(BoundValue {
-            sql: format!("${}", placeholder_idx),
-            param: Some((Box::new(bytes), Type::BYTEA)),
-        });
+    // 3.4. bit(n) / varbit(n) — the explicit CAST must include the length:
+    // `CAST($N AS bit)` defaults to `bit(1)`, truncating a wider value
+    // silently (#222). When `char_max_len` is known, emit
+    // `CAST($N AS bit(n))` / `CAST($N AS varbit(n))` instead. Falls through
+    // to the generic CAST (step 3.5) when the length is unknown.
+    if let Some(bt) = base_type {
+        let is_bit = bt == "BIT" || bt == "VARBIT" || bt == "BIT VARYING";
+        if is_bit {
+            if let Some(len) = options.char_max_len {
+                if len > 0 {
+                    let cast_type = if bt == "BIT" {
+                        format!("bit({len})")
+                    } else {
+                        format!("varbit({len})")
+                    };
+                    return Ok(BoundValue {
+                        sql: format!("CAST(${placeholder_idx} AS {cast_type})"),
+                        param: Some((Box::new(s.to_string()), Type::TEXT)),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3.5. Column types that need an explicit CAST (no text→type assignment
+    // cast). Must run before the BLOB decoder (step 3) and the TEXT fallback
+    // (step 13) — both would bind as TEXT, which PostgreSQL rejects for
+    // these types. The placeholder is pinned to TEXT so tokio-postgres
+    // doesn't fight the CAST (#220 item 4).
+    if let Some(bt) = base_type {
+        if let Some(cast_type) = type_needing_explicit_cast(bt) {
+            return Ok(BoundValue {
+                sql: format!("CAST(${placeholder_idx} AS {cast_type})"),
+                param: Some((Box::new(s.to_string()), Type::TEXT)),
+            });
+        }
+    }
+
+    // 3.6. JSON/JSONB column — a string value needs CAST($N AS json) because
+    // the native JSON binding (in bind_pg_value) only handles non-string
+    // values. A JSON string like "\"hello\"" or "{\"a\":1}" arrives as a
+    // Value::String and falls through to here (#220 item 4).
+    if let Some(bt) = base_type {
+        if bt == "JSON" || bt == "JSONB" {
+            return Ok(BoundValue {
+                sql: format!("CAST(${placeholder_idx} AS {})", bt.to_lowercase()),
+                param: Some((Box::new(s.to_string()), Type::TEXT)),
+            });
+        }
+    }
+
+    // 3. Blob wire format — only for bytea columns (or unknown types). For a
+    // text column, a string like "BLOB:1:a:Zg==" is a literal text value,
+    // not a wire-format blob, and must not be decoded (#220 item 4).
+    let is_bytea_target = base_type == Some("BYTEA") || base_type.is_none();
+    if is_bytea_target {
+        if let Some(bytes) = decode_blob_wire_format(s) {
+            return Ok(BoundValue {
+                sql: format!("${}", placeholder_idx),
+                param: Some((Box::new(bytes), Type::BYTEA)),
+            });
+        }
+    }
+    // A bytea column takes only the wire format above. Anything else (a
+    // `BLOB_FILE_REF:` the plugin can't resolve, corrupt base64) must fail,
+    // not reach step 12's `CAST(.. AS bytea)`, which would store the string's
+    // own bytes (#225).
+    if base_type == Some("BYTEA") {
+        return Err("bytea column requires a BLOB:<size>:<mime>:<base64> value".to_string());
     }
 
     // 4. Enum column — always coerces through its own type. Any of the later
@@ -256,12 +439,7 @@ fn bind_pg_string(
         let b = match lower.as_str() {
             "true" | "t" | "yes" | "y" | "on" | "1" => true,
             "false" | "f" | "no" | "n" | "off" | "0" => false,
-            _ => {
-                return Err(format!(
-                    "Cannot bind '{}' as boolean for target type BOOLEAN",
-                    s
-                ))
-            }
+            _ => return Err("Cannot bind value as boolean for target type BOOLEAN".to_string()),
         };
         return Ok(BoundValue {
             sql: format!("${}", placeholder_idx),
@@ -283,10 +461,15 @@ fn bind_pg_string(
         }
     }
 
+    // Steps 8-10 guess the target from the value's shape. In a known text
+    // column the value is the text itself: an md5 hash must not become a
+    // uuid, nor `ST_Name (x)` raw SQL (#225).
+    let text_column = base_type.is_some() && is_text_like(base_type);
+
     // 8. Raw SQL function passthrough (e.g. `ST_GeomFromText('POINT(1 2)', 4326)`)
     // — inlined verbatim, no bound parameter, so the function actually
     // executes server-side instead of being stored as its literal text.
-    if is_raw_sql_function(s) {
+    if !text_column && is_raw_sql_function(s) {
         return Ok(BoundValue {
             sql: s.to_string(),
             param: None,
@@ -296,7 +479,7 @@ fn bind_pg_string(
     // 9. WKT geometry literal (e.g. `POINT(1 2)`) — wrapped in
     // `ST_GeomFromText($N)` so PostGIS parses it into a geometry instead of
     // storing the raw WKT text.
-    if is_wkt_geometry(s) {
+    if !text_column && is_wkt_geometry(s) {
         return Ok(BoundValue {
             sql: format!("ST_GeomFromText(${})", placeholder_idx),
             param: Some((Box::new(s.to_string()), Type::TEXT)),
@@ -304,16 +487,20 @@ fn bind_pg_string(
     }
 
     // 10. UUID shape (value-based fallback, independent of column type)
-    if s.parse::<Uuid>().is_ok() {
+    if !text_column && s.parse::<Uuid>().is_ok() {
         return Ok(BoundValue {
             sql: format!("CAST(${} AS uuid)", placeholder_idx),
             param: Some((Box::new(s.to_string()), Type::TEXT)),
         });
     }
 
-    // 11. PG array literal (JSON array embedded in a string, e.g. "[1,2,3]")
+    // 11. PG array literal (JSON array embedded in a string, e.g. "[1,2,3]").
+    // Only for an array column or an unknown type: in a text column `[1,2,3]`
+    // is the value itself, and a user-defined range's text `[1.5,2.5]` is
+    // parsed by step 12's cast to the range type (#225).
     let trimmed = s.trim();
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+    let array_or_unknown = base_type.is_none_or(|bt| bt.starts_with('_'));
+    if array_or_unknown && trimmed.starts_with('[') && trimmed.ends_with(']') {
         if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
             let literal = json_array_to_pg_literal(&arr)?;
             return Ok(BoundValue {
@@ -323,11 +510,43 @@ fn bind_pg_string(
         }
     }
 
-    // 12. Final fallback: plain TEXT
+    // 12. A column whose type isn't text-like: let its input function parse
+    // the value. This is the text `read_rows` returns for composites, arrays,
+    // ranges and other types the steps above don't name (#225). Binding a
+    // TEXT parameter would fail for them anyway (no assignment cast), so this
+    // only changes values that used to error. No typmod: assignment to the
+    // column still enforces length/precision.
+    if let Some(cast_type) = options.cast_type {
+        if !is_text_like(base_type) {
+            return Ok(BoundValue {
+                sql: format!("CAST(${placeholder_idx} AS {cast_type})"),
+                param: Some((Box::new(s.to_string()), Type::TEXT)),
+            });
+        }
+    }
+
+    // 13. Final fallback: plain TEXT
     Ok(BoundValue {
         sql: format!("${}", placeholder_idx),
         param: Some((Box::new(s.to_string()), Type::TEXT)),
     })
+}
+
+/// Text-family target types, which take a plain TEXT parameter as is.
+fn is_text_like(base_type: Option<&str>) -> bool {
+    matches!(
+        base_type,
+        None | Some(
+            "TEXT"
+                | "CHARACTER VARYING"
+                | "VARCHAR"
+                | "CHARACTER"
+                | "CHAR"
+                | "BPCHAR"
+                | "NAME"
+                | "CITEXT"
+        )
+    )
 }
 
 /// Bind a value into an enum column via `CAST($N AS <qualified_enum>)`.
@@ -460,11 +679,67 @@ fn json_array_to_pg_literal(arr: &[Value]) -> Result<String, String> {
             }
             Value::Null => "NULL".to_string(),
             Value::Array(nested) => json_array_to_pg_literal(nested)?,
-            Value::Object(_) => return Err("Unsupported array element type".to_string()),
+            // A JSON object element (a `jsonb[]` value given as objects): its
+            // JSON text, for the `CAST(… AS jsonb[])` around the array (#225).
+            Value::Object(_) => format!("'{}'", elem.to_string().replace('\'', "''")),
         };
         parts.push(part);
     }
     Ok(format!("ARRAY[{}]", parts.join(", ")))
+}
+
+/// Quick shape check for a numeric literal: an optional sign, then digits with
+/// at most one `.`, and an optional exponent (`e`/`E` + optional sign + digits).
+/// Used by [`bind_pg_numeric_string`]'s `NUMERIC`/`DECIMAL` fallback to tell a
+/// wide valid numeric (which `rust_decimal::Decimal` rejected only for being
+/// too wide) from a non-numeric string (which must be rejected client-side).
+/// Conservative — rejects edge forms PostgreSQL also rejects, never accepts
+/// garbage: it must have at least one digit, and `.`/`e` cannot be the only
+/// content. Specials (`NaN`/`Infinity`/`-Infinity`) are handled separately by
+/// the caller before this is reached.
+fn looks_like_numeric_literal(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    // Optional leading sign.
+    if bytes[i] == b'+' || bytes[i] == b'-' {
+        i += 1;
+    }
+    let mut saw_digit = false;
+    // Integer digits (at least one, unless a fraction follows).
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        saw_digit = true;
+        i += 1;
+    }
+    // Optional fraction.
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_digit = true;
+            i += 1;
+        }
+    }
+    if !saw_digit {
+        return false;
+    }
+    // Optional exponent.
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false; // exponent with no digits
+        }
+    }
+    i == bytes.len()
 }
 
 /// Coerce a string value into a numeric PostgreSQL column (`smallint`
@@ -483,8 +758,7 @@ fn bind_pg_numeric_string(
             Some(s.parse::<i64>().map_or_else(
                 |_| {
                     Err(format!(
-                        "Cannot bind '{}' as integer for target type {}",
-                        s, base_type
+                        "Cannot bind value as integer for target type {base_type}"
                     ))
                 },
                 |i| {
@@ -495,25 +769,40 @@ fn bind_pg_numeric_string(
                 },
             ))
         }
-        "NUMERIC" | "DECIMAL" => Some(s.parse::<Decimal>().map_or_else(
-            |_| {
-                Err(format!(
-                    "Cannot bind '{}' as numeric for target type {}",
-                    s, base_type
-                ))
-            },
-            |d| {
-                Ok(BoundValue {
+        // NUMERIC/DECIMAL: always bind the exact string as TEXT and let the
+        // server cast it with `CAST($N AS numeric)`. `rust_decimal::Decimal`
+        // (the old path, `s.parse::<Decimal>()`) holds a 96-bit mantissa
+        // (~28-29 significant digits) and cannot represent `NaN`/`Infinity` —
+        // AND, critically, it silently *rounds* (not errors) on values with
+        // more than ~28 significant *fractional* digits, returning `Ok` with a
+        // truncated value that would then bind as `Type::NUMERIC` and corrupt
+        // the round-trip (a `numeric(40,36)` value would lose precision with
+        // no error). Always-TEXT+CAST avoids that: PostgreSQL's own `numeric`
+        // parser preserves the full precision, and `NaN`/`Infinity` are
+        // accepted exactly as `read_rows` emits them (`numeric::text`) (#214 item 1
+        // + review finding). Mirrors the UUID-shape fallback's TEXT+CAST
+        // pattern below. A non-numeric string is still rejected client-side by
+        // `looks_like_numeric_literal` so the PK path keeps its early rejection.
+        "NUMERIC" | "DECIMAL" => {
+            if s.eq_ignore_ascii_case("NaN")
+                || s.eq_ignore_ascii_case("Infinity")
+                || s.eq_ignore_ascii_case("-Infinity")
+                || looks_like_numeric_literal(s)
+            {
+                Some(Ok(BoundValue {
                     sql: format!("CAST(${} AS numeric)", placeholder_idx),
-                    param: Some((Box::new(d), Type::NUMERIC)),
-                })
-            },
-        )),
+                    param: Some((Box::new(s.to_string()), Type::TEXT)),
+                }))
+            } else {
+                Some(Err(format!(
+                    "Cannot bind value as numeric for target type {base_type}"
+                )))
+            }
+        }
         "REAL" | "DOUBLE PRECISION" | "FLOAT4" | "FLOAT8" => Some(s.parse::<f64>().map_or_else(
             |_| {
                 Err(format!(
-                    "Cannot bind '{}' as float for target type {}",
-                    s, base_type
+                    "Cannot bind value as float for target type {base_type}"
                 ))
             },
             |f| {
