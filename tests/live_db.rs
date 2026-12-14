@@ -3677,9 +3677,14 @@ fn user_management_round_trip_through_plugin() {
         );
 
         let users = plugin.call_ok("get_db_users", json!({"params": params}));
-        let created = users
-            .as_array()
-            .unwrap()
+        let users_arr = users.as_array().unwrap();
+        assert!(
+            !users_arr
+                .iter()
+                .any(|u| u["user"].as_str().is_some_and(|s| s.starts_with("pg_"))),
+            "built-in pg_* roles must be filtered from get_db_users"
+        );
+        let created = users_arr
             .iter()
             .find(|u| u["user"] == role)
             .expect("created role must be listed by get_db_users");
@@ -3734,7 +3739,7 @@ fn user_management_round_trip_through_plugin() {
                 "params": params,
                 "user": role,
                 "host": "",
-                "database": db,
+                "database": null,
                 "schema": "public",
                 "table": null,
                 "privileges": ["USAGE"],
@@ -3749,7 +3754,7 @@ fn user_management_round_trip_through_plugin() {
                 "params": params,
                 "user": role,
                 "host": "",
-                "database": db,
+                "database": null,
                 "schema": "public",
                 "table": table,
                 "privileges": ["SELECT", "INSERT"],
@@ -3822,10 +3827,10 @@ fn user_management_round_trip_through_plugin() {
         assert!(!raw_grants.as_array().unwrap().is_empty());
 
         // Revoke table, schema, database grants before DROP ROLE
-        for (schema, tbl, priv_list) in [
-            (Some("public"), Some(table), vec!["SELECT", "INSERT"]),
-            (Some("public"), None, vec!["USAGE"]),
-            (None, None, vec!["CONNECT"]),
+        for (grant_db, schema, tbl, priv_list) in [
+            (None, Some("public"), Some(table), vec!["SELECT", "INSERT"]),
+            (None, Some("public"), None, vec!["USAGE"]),
+            (Some(db.as_str()), None, None, vec!["CONNECT"]),
         ] {
             plugin.call_ok(
                 "apply_db_user_privileges",
@@ -3833,7 +3838,7 @@ fn user_management_round_trip_through_plugin() {
                     "params": params,
                     "user": role,
                     "host": "",
-                    "database": db,
+                    "database": grant_db,
                     "schema": schema,
                     "table": tbl,
                     "privileges": priv_list,

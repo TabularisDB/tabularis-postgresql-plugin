@@ -452,6 +452,7 @@ async fn live_postgres_user_management_lifecycle() {
         .unwrap();
 
     let users = exec_get_db_users(&admin_params).await.unwrap();
+    assert!(!users.iter().any(|u| u.user.starts_with("pg_")));
     let created = users.iter().find(|u| u.user == test_role).unwrap();
     assert_eq!(created.can_login, Some(true));
     assert!(!created.locked);

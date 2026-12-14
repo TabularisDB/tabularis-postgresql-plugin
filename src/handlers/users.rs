@@ -220,6 +220,9 @@ pub(crate) fn drop_role_sql(user: &str) -> Result<String, String> {
     Ok(format!("DROP ROLE {}", quote_identifier(user)))
 }
 
+/// Builds `ALTER ROLE ... WITH PASSWORD ...`.
+///
+/// An empty `password` clears the role's stored password (`WITH PASSWORD NULL`).
 pub(crate) fn set_role_password_sql(user: &str, password: &str) -> Result<String, String> {
     validate_non_empty(user, "Role name")?;
     validate_password(password)?;
@@ -607,6 +610,8 @@ pub async fn drop_db_user(id: Value, params: &Value) -> Value {
     }
 }
 
+/// Sets or clears a role's password; an empty `password` clears the stored
+/// password (`ALTER ROLE ... WITH PASSWORD NULL`).
 pub async fn set_db_user_password(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
     let user = params.get("user").and_then(Value::as_str).unwrap_or("");
@@ -650,6 +655,7 @@ async fn exec_get_db_users(conn_params: &ConnectionParams) -> Result<Vec<DbUserI
     let sql = r#"
         SELECT rolname, rolcanlogin, rolsuper
         FROM pg_roles
+        WHERE rolname !~ '^pg_'
         ORDER BY rolname
     "#;
     match client::query_rows(conn_params, sql, &[]).await {
