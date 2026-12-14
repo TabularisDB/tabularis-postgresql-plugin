@@ -7,7 +7,9 @@
 //! (`.rules/rust.md` #4/#5) — loaded via
 //! `#[cfg(test)] #[path = "metadata_tests.rs"] mod metadata_tests;`.
 
-use super::{build_table_ddl, column_default_value, routine_query_for_version};
+use super::{
+    build_table_ddl, column_default_value, database_list_candidates, routine_query_for_version,
+};
 use serde_json::{json, Map, Value};
 
 #[test]
@@ -346,4 +348,29 @@ fn column_default_value_drops_empty_defaults() {
         None,
         "no default at all -> None"
     );
+}
+
+#[test]
+fn database_list_tries_postgres_then_the_configured_database_then_template1() {
+    assert_eq!(
+        database_list_candidates(Some("defaultdb")),
+        ["postgres", "defaultdb", "template1"]
+    );
+}
+
+#[test]
+fn database_list_skips_an_empty_or_duplicate_configured_database() {
+    for configured in [
+        None,
+        Some(""),
+        Some("  "),
+        Some("postgres"),
+        Some("template1"),
+    ] {
+        assert_eq!(
+            database_list_candidates(configured),
+            ["postgres", "template1"],
+            "configured database {configured:?}"
+        );
+    }
 }

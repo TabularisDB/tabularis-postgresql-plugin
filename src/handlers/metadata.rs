@@ -6,22 +6,50 @@ use crate::client;
 use crate::models::{inner_params, ConnectionParams};
 use crate::rpc::{error_response, ok_response};
 
-pub async fn get_databases(id: Value, params: &Value) -> Value {
-    let mut conn_params = ConnectionParams::from_value(inner_params(params));
-    // Must connect to 'postgres' maintenance DB to list all databases.
-    conn_params.database = Some("postgres".to_string());
-
-    match client::query_strings(
-        &conn_params,
-        "SELECT datname::text FROM pg_database WHERE datistemplate = false ORDER BY datname",
-        &[],
-        "datname",
-    )
-    .await
-    {
-        Ok(databases) => ok_response(id, json!(databases)),
-        Err(e) => error_response(id, -32603, &e),
+/// Databases to connect to, in order, when listing the cluster's databases.
+///
+/// `pg_database` is shared by the whole cluster, so any database that the
+/// user can connect to will do. The `postgres` maintenance database is the
+/// usual choice, but nothing guarantees that it exists: managed services such
+/// as DigitalOcean only create `defaultdb`. So fall back to the database the
+/// connection names, if any, and then to `template1`, as `psql -l` does.
+fn database_list_candidates(configured: Option<&str>) -> Vec<String> {
+    let mut candidates = vec!["postgres".to_string()];
+    if let Some(database) = configured.map(str::trim).filter(|d| !d.is_empty()) {
+        if !candidates.iter().any(|c| c == database) {
+            candidates.push(database.to_string());
+        }
     }
+    if !candidates.iter().any(|c| c == "template1") {
+        candidates.push("template1".to_string());
+    }
+    candidates
+}
+
+pub async fn get_databases(id: Value, params: &Value) -> Value {
+    let base_params = ConnectionParams::from_value(inner_params(params));
+    let mut first_error = None;
+
+    for database in database_list_candidates(base_params.database.as_deref()) {
+        let mut conn_params = base_params.clone();
+        conn_params.database = Some(database);
+        match client::query_strings(
+            &conn_params,
+            "SELECT datname::text FROM pg_database WHERE datistemplate = false ORDER BY datname",
+            &[],
+            "datname",
+        )
+        .await
+        {
+            Ok(databases) => return ok_response(id, json!(databases)),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+
+    // Report the error for `postgres`, the database users expect to be tried.
+    error_response(id, -32603, &first_error.unwrap_or_default())
 }
 
 pub async fn get_schemas(id: Value, params: &Value) -> Value {
