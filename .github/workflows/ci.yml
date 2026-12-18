@@ -117,6 +117,26 @@ jobs:
           # newer release changes what's declared as optional.
           ignore: RUSTSEC-2026-0235
 
+  baseline-cpu:
+    name: Baseline x86-64 CPU (TLS connect)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install qemu-user
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user
+
+      # A release build, the same command release.yml uses, so this checks
+      # what ships.
+      - name: Build
+        run: cargo build --release --target x86_64-unknown-linux-gnu
+
+      - name: Connect over TLS on an emulated Sandy Bridge CPU
+        run: scripts/smoke-test-baseline-cpu.sh target/x86_64-unknown-linux-gnu/release/postgresql-plugin
+
   live-db-integration:
     name: Live PostgreSQL integration
     runs-on: ubuntu-latest
