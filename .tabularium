@@ -70,6 +70,8 @@
     "routine_management": true,
     "triggers": true,
     "user_management": true,
+    "server_sessions": true,
+    "server_session_blocking_chains": true,
     "file_based": false,
     "folder_based": false,
     "connection_string": true,

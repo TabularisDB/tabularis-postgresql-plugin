@@ -365,3 +365,45 @@ async fn user_management_rpc_methods_are_dispatched() {
         .unwrap()
         .contains("empty"));
 }
+
+#[test]
+fn the_manifest_declares_server_sessions_and_blocking_chains_capabilities() {
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../.tabularium")).expect("manifest is JSON");
+    assert_eq!(
+        manifest["capabilities"]["server_sessions"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        manifest["capabilities"]["server_session_blocking_chains"],
+        serde_json::json!(true)
+    );
+}
+
+#[tokio::test]
+async fn server_session_rpc_methods_are_dispatched() {
+    for (id, method, payload) in [
+        (20, "list_server_sessions", r#"{"params":"invalid"}"#),
+        (21, "list_server_session_waits", r#"{"params":"invalid"}"#),
+        (
+            22,
+            "cancel_server_session",
+            r#"{"params":{"host":"h","database":"d","username":"u"},"session_id":"bad"}"#,
+        ),
+        (
+            23,
+            "terminate_server_session",
+            r#"{"params":{"host":"h","database":"d","username":"u"}}"#,
+        ),
+    ] {
+        let line =
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{payload}}}"#);
+        let resp = handle_line(&line).await.expect("rpc response");
+        assert_eq!(resp["id"], id);
+        assert_eq!(
+            resp["error"]["code"].as_i64(),
+            Some(-32602),
+            "expected -32602 invalid params (not -32601) for {method}: {resp}"
+        );
+    }
+}
