@@ -13,10 +13,22 @@ set -euo pipefail
 BIN=$(realpath "$1")
 CONTAINER=baseline-cpu-pg
 PORT=54329
+SYSROOT=$(mktemp -d)
 
-cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
+cleanup() {
+  docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+  rm -rf "$SYSROOT"
+}
 trap cleanup EXIT
 cleanup
+mkdir -p "$SYSROOT"
+
+# ubuntu-26.04 runners ship glibc built for x86-64-v3, which refuses to start
+# on the emulated CPU. Debian's glibc is baseline x86-64, so the emulated run
+# loads that instead and only the plugin binary is under test.
+sysroot_id=$(docker create debian:trixie-slim)
+docker export "$sysroot_id" | tar -x -C "$SYSROOT"
+docker rm "$sysroot_id" >/dev/null
 
 # The postgres image ships a self-signed snakeoil cert, which is enough for
 # sslmode=require.
@@ -54,4 +66,4 @@ check() {
 # The native run proves the environment works, so a failure under emulation
 # is down to the CPU.
 check "native CPU" env
-check "emulated Sandy Bridge CPU" qemu-x86_64 -cpu SandyBridge
+check "emulated Sandy Bridge CPU" qemu-x86_64 -cpu SandyBridge -L "$SYSROOT"
