@@ -14,4 +14,5 @@ pub mod routines;
 
 pub mod database_import;
 pub mod database_operations;
+pub mod sessions;
 pub mod users;

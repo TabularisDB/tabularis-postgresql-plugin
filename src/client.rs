@@ -213,6 +213,20 @@ pub async fn query_rows(
         .map_err(|e| format_pg_error(&e))
 }
 
+/// Run a query with explicit wire types and preserve the PostgreSQL SQLSTATE
+/// alongside the formatted error message for callers that classify server errors.
+pub(crate) async fn query_rows_with_sqlstate(
+    params: &ConnectionParams,
+    query: &str,
+    typed_params: &[(&(dyn ToSql + Sync), Type)],
+) -> Result<Vec<Row>, (Option<String>, String)> {
+    let client = get_pool_client(params).await.map_err(|e| (None, e))?;
+    client.query_typed(query, typed_params).await.map_err(|e| {
+        let sql_state = e.as_db_error().map(|db| db.code().code().to_string());
+        (sql_state, format_pg_error(&e))
+    })
+}
+
 /// Execute a statement with explicit per-placeholder wire types. Required
 /// for `CAST($N AS X)`-style placeholders where letting the server infer the
 /// type from query context would reject the bind before PostgreSQL's own

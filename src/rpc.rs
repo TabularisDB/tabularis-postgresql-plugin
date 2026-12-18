@@ -192,6 +192,16 @@ pub async fn handle_line(line: &str) -> Option<Value> {
         "set_db_user_password" => handlers::users::set_db_user_password(id, &params).await,
         "apply_db_user_privileges" => handlers::users::apply_db_user_privileges(id, &params).await,
 
+        // Server sessions & blocking chains
+        "list_server_sessions" => handlers::sessions::list_server_sessions(id, &params).await,
+        "list_server_session_waits" => {
+            handlers::sessions::list_server_session_waits(id, &params).await
+        }
+        "cancel_server_session" => handlers::sessions::cancel_server_session(id, &params).await,
+        "terminate_server_session" => {
+            handlers::sessions::terminate_server_session(id, &params).await
+        }
+
         other => not_implemented(id, other),
     };
 
