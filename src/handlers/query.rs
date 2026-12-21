@@ -9,7 +9,7 @@ use crate::cancel;
 use crate::client;
 use crate::extract::extract_value;
 use crate::models::{inner_params, ConnectionParams};
-use crate::rpc::{error_response, ok_response};
+use crate::rpc::{error_response, object, ok_response};
 use crate::session;
 use crate::utils::identifiers::quote_identifier;
 
@@ -37,7 +37,7 @@ pub async fn execute_query(id: Value, params: &Value) -> Value {
             .await
         {
             Ok((mut results, in_transaction)) => {
-                let statement = results.pop().unwrap_or(Value::Null);
+                let mut statement = results.pop().unwrap_or(Value::Null);
                 match statement.get("error").and_then(Value::as_str) {
                     // Still a reply, not an RPC error, so the host learns the state a failed COMMIT left.
                     Some(error) => ok_response(
@@ -45,10 +45,17 @@ pub async fn execute_query(id: Value, params: &Value) -> Value {
                         json!({ "error": error, "in_transaction": in_transaction }),
                     ),
                     None => {
-                        let result = statement.get("result").cloned().unwrap_or(Value::Null);
+                        // Moved out, not cloned: this is the whole row set (#252).
+                        let result = statement
+                            .get_mut("result")
+                            .map(Value::take)
+                            .unwrap_or(Value::Null);
                         ok_response(
                             id,
-                            json!({ "result": result, "in_transaction": in_transaction }),
+                            object([
+                                ("result", result),
+                                ("in_transaction", in_transaction.into()),
+                            ]),
                         )
                     }
                 }
@@ -94,9 +101,12 @@ pub async fn execute_query_batch(id: Value, params: &Value) -> Value {
         Ok((results, in_transaction)) => match session {
             Some(_) => ok_response(
                 id,
-                json!({ "results": results, "in_transaction": in_transaction }),
+                object([
+                    ("results", Value::Array(results)),
+                    ("in_transaction", in_transaction.into()),
+                ]),
             ),
-            None => ok_response(id, json!(results)),
+            None => ok_response(id, Value::Array(results)),
         },
         Err(e) => error_response(id, -32603, &e),
     }
@@ -359,11 +369,11 @@ async fn run_batch_in_session(
         }
 
         match outcome.result {
-            Ok(result) => results.push(json!({
-                "result": result,
-                "error": null,
-                "execution_time_ms": elapsed_ms,
-            })),
+            Ok(result) => results.push(object([
+                ("result", result),
+                ("error", Value::Null),
+                ("execution_time_ms", elapsed_ms.into()),
+            ])),
             Err(e) => results.push(json!({
                 "result": null,
                 "error": e,
@@ -1890,13 +1900,7 @@ pub(crate) async fn exec_query_on_client(
         };
 
         return QueryOutcome {
-            result: Ok(json!({
-                "columns": columns,
-                "rows": [],
-                "affected_rows": 0,
-                "truncated": false,
-                "pagination": pagination,
-            })),
+            result: Ok(result_set(columns, Vec::new(), false, pagination)),
             txn_aborted: false,
         };
     }
@@ -1944,15 +1948,26 @@ pub(crate) async fn exec_query_on_client(
     };
 
     QueryOutcome {
-        result: Ok(json!({
-            "columns": columns,
-            "rows": json_rows,
-            "affected_rows": 0,
-            "truncated": truncated,
-            "pagination": pagination,
-        })),
+        result: Ok(result_set(columns, json_rows, truncated, pagination)),
         txn_aborted: false,
     }
+}
+
+/// A result-set reply, built by moving `rows` in rather than letting
+/// `json!` copy it (#252).
+fn result_set(
+    columns: Vec<String>,
+    rows: Vec<Value>,
+    truncated: bool,
+    pagination: Option<Value>,
+) -> Value {
+    object([
+        ("columns", columns.into()),
+        ("rows", Value::Array(rows)),
+        ("affected_rows", 0.into()),
+        ("truncated", truncated.into()),
+        ("pagination", pagination.unwrap_or(Value::Null)),
+    ])
 }
 
 /// What a statement does to the surrounding transaction.
