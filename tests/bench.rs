@@ -47,6 +47,8 @@ fn conn_params() -> Value {
         "username": env_or("PGUSER", "postgres"),
         "password": env_or("PGPASSWORD", "password"),
         "database": env_or("PGDATABASE", "testdb"),
+        // Pinned, not left to `prefer`, so the report's "no TLS" holds.
+        "ssl_mode": "disable",
     })
 }
 
@@ -168,9 +170,7 @@ impl Plugin {
 
     /// Kill the process and return its peak resident memory in bytes.
     fn finish(mut self) -> Option<u64> {
-        let mut child = self.child.take()?;
-        let _ = child.kill();
-        reap_peak_rss(&mut child)
+        kill_and_peak_rss(self.child.take()?)
     }
 }
 
@@ -186,7 +186,8 @@ impl Drop for Plugin {
 /// `ru_maxrss` from `wait4` covers only this child, unlike
 /// `RUSAGE_CHILDREN`, which keeps the maximum of every child reaped so far.
 #[cfg(unix)]
-fn reap_peak_rss(child: &mut Child) -> Option<u64> {
+fn kill_and_peak_rss(mut child: Child) -> Option<u64> {
+    let _ = child.kill();
     let pid = child.id() as libc::pid_t;
     let mut status = 0;
     // SAFETY: `rusage` is plain data; `wait4` fills it for our own child.
@@ -203,10 +204,24 @@ fn reap_peak_rss(child: &mut Child) -> Option<u64> {
     })
 }
 
-#[cfg(not(unix))]
-fn reap_peak_rss(child: &mut Child) -> Option<u64> {
+/// `PeakWorkingSetSize`, read before the kill (a killed process's counters
+/// are not guaranteed), once the response is in, so it covers the request.
+#[cfg(windows)]
+fn kill_and_peak_rss(mut child: Child) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+
+    let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: the counters are plain data, `cb` is their size, and the
+    // handle is our own child's, open until `child` drops.
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    counters.cb = cb;
+    let ok = unsafe { GetProcessMemoryInfo(child.as_raw_handle(), &mut counters, cb) };
+    let _ = child.kill();
     let _ = child.wait();
-    None
+    (ok != 0).then_some(counters.PeakWorkingSetSize as u64)
 }
 
 fn result_of(line: &str, id: u64) -> Result<Value, String> {
@@ -465,6 +480,72 @@ fn server_version(bin: &str, timeout: Duration) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+/// CPU model and physical RAM, best effort, for the report header.
+fn hardware() -> String {
+    let gib = |bytes: u64| format!("{:.0} GiB RAM", bytes as f64 / (1u64 << 30) as f64);
+    let (cpu, ram) = hardware_details();
+    format!(
+        "{}, {} logical CPUs, {}",
+        cpu.unwrap_or_else(|| "unknown CPU".into()),
+        std::thread::available_parallelism().map_or(0, |n| n.get()),
+        ram.map_or("unknown RAM".into(), gib),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn hardware_details() -> (Option<String>, Option<u64>) {
+    let sysctl = |key: &str| {
+        let out = Command::new("sysctl").args(["-n", key]).output().ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    (
+        sysctl("machdep.cpu.brand_string"),
+        sysctl("hw.memsize").and_then(|s| s.parse().ok()),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn hardware_details() -> (Option<String>, Option<u64>) {
+    let field = |path: &str, key: &str| {
+        let text = std::fs::read_to_string(path).ok()?;
+        text.lines()
+            .find(|l| l.starts_with(key))
+            .and_then(|l| l.split_once(':'))
+            .map(|(_, v)| v.trim().to_string())
+    };
+    let kib = field("/proc/meminfo", "MemTotal")
+        .and_then(|v| v.trim_end_matches(" kB").parse::<u64>().ok());
+    (field("/proc/cpuinfo", "model name"), kib.map(|k| k * 1024))
+}
+
+#[cfg(windows)]
+fn hardware_details() -> (Option<String>, Option<u64>) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    // SAFETY: plain data with `dwLength` set, as the API requires.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let ram = (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullTotalPhys);
+    (std::env::var("PROCESSOR_IDENTIFIER").ok(), ram)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn hardware_details() -> (Option<String>, Option<u64>) {
+    (None, None)
+}
+
+/// A short hash of the binary, so a report names exactly what it measured.
+fn binary_digest(bin: &str) -> String {
+    use sha2::{Digest, Sha256};
+    std::fs::read(bin).map_or("unreadable".into(), |bytes| {
+        Sha256::digest(&bytes)
+            .iter()
+            .take(6)
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    })
+}
+
 #[test]
 #[ignore = "benchmark: needs a live PostgreSQL and POSTGRES_PLUGIN_BIN (see docs/benchmark.md)"]
 fn benchmark_paged_and_unlimited_queries() {
@@ -515,16 +596,21 @@ fn benchmark_paged_and_unlimited_queries() {
 
     let mut report = format!(
         "## Plugin benchmark\n\n\
-         - Binary: `{bin}`\n\
-         - PostgreSQL: {}\n\
-         - Platform: {} {}, {} logical CPUs\n\
+         - Binary: `{bin}`, sha256 `{}`, revision {}\n\
+         - PostgreSQL: {}, `{}:{}/{}`, plain TCP, no TLS, no pooler\n\
+         - Platform: {} {}, {}\n\
          - Samples per mode: {samples} (fresh process each)\n\n\
          | Mode | OK | Rows | Response bytes | Startup ms | Latency ms | Peak RSS MiB |\n\
          | --- | --- | --- | --- | --- | --- | --- |\n",
+        binary_digest(&bin),
+        env_or("BENCH_REVISION", "unrecorded"),
         server_version(&bin, timeout),
+        env_or("PGHOST", "127.0.0.1"),
+        env_or("PGPORT", "54320"),
+        env_or("PGDATABASE", "testdb"),
         std::env::consts::OS,
         std::env::consts::ARCH,
-        std::thread::available_parallelism().map_or(0, |n| n.get()),
+        hardware(),
     );
     let mut failures = Vec::new();
     for mode in &modes {

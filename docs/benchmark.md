@@ -37,9 +37,11 @@ Every sample runs in a fresh plugin process:
 - **Latency** is from writing the request to receiving the complete
   response line. A reader thread drains stdout throughout.
 - **Response bytes** is the length of that line.
-- **Peak RSS** is the plugin's own high-water mark, read from `wait4` when
-  the process is reaped, so the harness is never counted. A fresh process
-  per sample keeps the 100k peak out of the 500-row figures.
+- **Peak RSS** is the plugin's own high-water mark, so the harness is never
+  counted: `ru_maxrss` from `wait4` when the process is reaped on Linux and
+  macOS, and `PeakWorkingSetSize` from `GetProcessMemoryInfo` just before
+  the kill on Windows. A fresh process per sample keeps the 100k peak out of
+  the 500-row figures.
 
 After the clock stops, every returned row is compared against the formula
 for its id, along with the column list, the row count and `has_more`. An
@@ -65,9 +67,12 @@ POSTGRES_PLUGIN_BIN=target/release/postgresql-plugin \
 ```
 
 The Markdown report goes to stderr. Set `BENCH_REPORT=path.md` to also
-write it to a file. Connection settings come from `PGHOST`, `PGPORT`,
-`PGUSER`, `PGPASSWORD` and `PGDATABASE`. The report records the binary
-path, PostgreSQL version and platform, never credentials.
+write it to a file, and `BENCH_REVISION=$(git rev-parse --short HEAD)` to
+record the source revision. Connection settings come from `PGHOST`,
+`PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE`, with `ssl_mode` pinned to
+`disable`. The report records the binary path and a SHA-256 prefix of the
+binary, the PostgreSQL version and endpoint, the OS, CPU model, logical CPU
+count and RAM, never credentials.
 
 ## Comparing two binaries
 
@@ -90,26 +95,43 @@ POSTGRES_PLUGIN_BIN=target/release/postgresql-plugin \
 Treat a difference as real only when the two ranges don't overlap. Swap the
 run order once to rule out a warm-cache effect.
 
-On Windows, the binary is `postgresql-plugin.exe` and the same command works
-from PowerShell with `$env:POSTGRES_PLUGIN_BIN = "..."`. Latency, bytes and
-row checks are reported there, but peak RSS shows `n/a` because the harness
-only reads it through `wait4` on Unix. Until Windows support lands, read the
-peak with `Get-Process postgresql-plugin | Select PeakWorkingSet64` while a
-sample is running, or with Process Explorer.
+### On Windows
+
+The steps are the same from PowerShell. Use Docker Desktop or a native
+PostgreSQL install for the server:
+
+```powershell
+git worktree add ..\plugin-before main
+cargo build --release --manifest-path ..\plugin-before\Cargo.toml
+cargo build --release
+
+$env:BENCH_SAMPLES = "9"
+$env:POSTGRES_PLUGIN_BIN = "..\plugin-before\target\release\postgresql-plugin.exe"
+$env:BENCH_REPORT = "bench-before.md"
+cargo test --release --test bench -- --ignored --nocapture
+$env:POSTGRES_PLUGIN_BIN = "target\release\postgresql-plugin.exe"
+$env:BENCH_REPORT = "bench-after.md"
+cargo test --release --test bench -- --ignored --nocapture
+```
+
+Peak RSS there is the peak working set, which matches what Task Manager and
+the SQLly benchmark report. Close Tabularis and other heavy processes first,
+and keep the machine on mains power with the same power plan for both runs.
 
 ## Baseline
 
-Revision `0b4d7e2` (1.0.0-rc.17), Apple M-series laptop (macOS, aarch64, 15
-logical CPUs), PostgreSQL 16.14 in a local Podman container, plain TCP on
-localhost, no TLS, no pooler:
+Plugin source at `0b4d7e2` (1.0.0-rc.17), Apple M5 Pro (macOS, aarch64, 15
+logical CPUs, 24 GiB RAM), PostgreSQL 16.14 in a local Podman container,
+plain TCP on localhost, no TLS, no pooler, 5 samples per mode:
 
 | Mode | OK | Rows | Response bytes | Startup ms | Latency ms | Peak RSS MiB |
 | --- | --- | --- | --- | --- | --- | --- |
-| 5k-page500-session | 5/5 | 500 | 51268 | 12.2 (10.2–12.5) | 2.2 (1.9–2.3) | 12.9 (12.9–13.0) |
-| 5k-page500-sessionless | 5/5 | 500 | 51234 | 14.1 (11.3–15.3) | 1.9 (1.7–2.1) | 11.8 (11.7–11.8) |
-| 100k-unlimited-session | 5/5 | 100000 | 11670899 | 14.4 (11.3–19.1) | 295.3 (279.2–337.1) | 626.2 (595.6–629.3) |
-| 100k-unlimited-sessionless | 5/5 | 100000 | 11670865 | 12.6 (11.9–13.4) | 206.8 (186.4–224.1) | 412.9 (410.2–413.0) |
+| 5k-page500-session | 5/5 | 500 | 51268 | 12.3 (11.5–15.2) | 2.4 (2.2–2.4) | 12.6 (12.5–12.7) |
+| 5k-page500-sessionless | 5/5 | 500 | 51234 | 12.9 (11.8–14.1) | 1.8 (1.7–1.9) | 11.3 (11.1–11.6) |
+| 100k-unlimited-session | 5/5 | 100000 | 11670899 | 14.6 (11.7–15.9) | 275.5 (266.4–309.3) | 626.0 (595.3–629.3) |
+| 100k-unlimited-sessionless | 5/5 | 100000 | 11670865 | 12.8 (12.4–16.3) | 195.5 (177.6–218.0) | 411.2 (382.0–413.8) |
 
-Times and memory are median (min–max). The roughly 210 MiB gap between the
-session and sessionless 100k peaks is the extra result copies on the
-session path, tracked in #252.
+Times and memory are median (min–max). The roughly 215 MiB and 80 ms gap
+between the session and sessionless 100k runs comes from the extra result
+copies on the session path, tracked in #252. Three earlier runs of the same
+binary agreed within these ranges.
