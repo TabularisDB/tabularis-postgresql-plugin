@@ -1,6 +1,6 @@
 //! Native whole-database operations; mirrors the built-in PostgreSQL driver.
 use crate::{
-    client,
+    client, maintenance,
     models::{inner_params, ConnectionParams},
     rpc::{error_response, ok_response},
 };
@@ -67,9 +67,11 @@ async fn execute(request: &Value) -> Result<(), String> {
             }
             client::close_database_pool(&params)?;
             let mut admin = params.clone();
-            admin.database = Some("postgres".into());
             admin.startup_script = None;
-            let client = client::oneshot_pool_client(&admin).await?;
+            // Any database other than the target will do for the admin
+            // connection; `postgres` and `template1` are both protected
+            // above, so neither can be the target.
+            let client = maintenance::open(&admin, &maintenance::default_candidates()).await?;
             return client
                 .batch_execute(&format!(
                     "DROP DATABASE \"{}\"",

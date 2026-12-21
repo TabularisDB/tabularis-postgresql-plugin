@@ -8,8 +8,8 @@
 //! `#[cfg(test)] #[path = "metadata_tests.rs"] mod metadata_tests;`.
 
 use super::{
-    build_table_ddl, column_default_value, database_list_candidates, is_generated_sql,
-    routine_query_for_version, top_level_fk_sql,
+    build_table_ddl, column_default_value, is_generated_sql, routine_query_for_version,
+    top_level_fk_sql,
 };
 use serde_json::{json, Map, Value};
 
@@ -349,31 +349,6 @@ fn column_default_value_drops_empty_defaults() {
         None,
         "no default at all -> None"
     );
-}
-
-#[test]
-fn database_list_tries_postgres_then_the_configured_database_then_template1() {
-    assert_eq!(
-        database_list_candidates(Some("defaultdb")),
-        ["postgres", "defaultdb", "template1"]
-    );
-}
-
-#[test]
-fn database_list_skips_an_empty_or_duplicate_configured_database() {
-    for configured in [
-        None,
-        Some(""),
-        Some("  "),
-        Some("postgres"),
-        Some("template1"),
-    ] {
-        assert_eq!(
-            database_list_candidates(configured),
-            ["postgres", "template1"],
-            "configured database {configured:?}"
-        );
-    }
 }
 
 // #248: a server rejects a catalog column it doesn't have, so each version
