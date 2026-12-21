@@ -3875,3 +3875,134 @@ fn user_management_round_trip_through_plugin() {
         std::panic::resume_unwind(panic);
     }
 }
+
+#[test]
+fn execute_query_reports_where_each_result_column_comes_from() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let customers = format!("cs_customers_{id}");
+    let orders = format!("cs_orders_{id}");
+    let view = format!("cs_view_{id}");
+    let session = format!("col-src-{id}");
+    let run = |plugin: &mut Plugin, query: &str, extra: Value| {
+        let mut request = json!({"params": params, "query": query});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().cloned().unwrap_or_default());
+        plugin.call_ok("execute_query", request)
+    };
+    for setup in [
+        format!("CREATE TABLE public.\"{customers}\" (id int PRIMARY KEY, name text)"),
+        format!(
+            "CREATE TABLE public.\"{orders}\" \
+             (id int PRIMARY KEY, customer_id int, parent_id int, total int)"
+        ),
+        format!("CREATE VIEW public.\"{view}\" AS SELECT id, name FROM public.\"{customers}\""),
+        format!("INSERT INTO public.\"{customers}\" VALUES (1, 'ann')"),
+        format!("INSERT INTO public.\"{orders}\" VALUES (10, 1, NULL, 5), (11, 1, 10, 7)"),
+    ] {
+        run(&mut plugin, &setup, json!({}));
+    }
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let src = |table: &str, column: &str| json!({"schema": "public", "table": table, "column": column});
+
+        // A join with a label alias, a computed column and a table alias.
+        let join = format!(
+            "SELECT o.id AS order_id, c.name, o.total + 1 AS bumped \
+             FROM public.\"{orders}\" o JOIN public.\"{customers}\" c ON c.id = o.customer_id \
+             ORDER BY o.id"
+        );
+        let result = run(&mut plugin, &join, json!({}));
+        assert_eq!(
+            result["column_sources"],
+            json!([src(&orders, "id"), src(&customers, "name"), null]),
+            "the original column name is reported, not the label; an expression is null"
+        );
+        assert_eq!(result["columns"].as_array().unwrap().len(), 3);
+
+        // The same query as a paginated page (the SQL is wrapped in a subquery).
+        let paged = run(&mut plugin, &join, json!({"limit": 1, "page": 1}));
+        assert_eq!(
+            paged["column_sources"], result["column_sources"],
+            "paginated"
+        );
+
+        // With a schema set (the search path travels with the query).
+        let scoped = run(&mut plugin, &join, json!({"schema": "public"}));
+        assert_eq!(scoped["column_sources"], result["column_sources"], "schema");
+
+        // A self-join: both instances map to the same table.
+        let self_join = format!(
+            "SELECT p.id, c.id AS child_id FROM public.\"{orders}\" p \
+             JOIN public.\"{orders}\" c ON c.parent_id = p.id"
+        );
+        let result = run(&mut plugin, &self_join, json!({}));
+        assert_eq!(
+            result["column_sources"],
+            json!([src(&orders, "id"), src(&orders, "id")])
+        );
+
+        // A result without rows still reports the origins.
+        let empty = run(
+            &mut plugin,
+            &format!("SELECT id, name FROM public.\"{customers}\" WHERE false"),
+            json!({}),
+        );
+        assert_eq!(empty["rows"], json!([]));
+        assert_eq!(
+            empty["column_sources"],
+            json!([src(&customers, "id"), src(&customers, "name")])
+        );
+
+        // A view is reported as the table of its columns (the host decides
+        // what is editable from there).
+        let from_view = run(
+            &mut plugin,
+            &format!("SELECT id FROM public.\"{view}\""),
+            json!({}),
+        );
+        assert_eq!(from_view["column_sources"], json!([src(&view, "id")]));
+
+        // No table column at all: the field is left out.
+        let literal = run(&mut plugin, "SELECT 1 AS one, now() AS at", json!({}));
+        assert!(literal.get("column_sources").is_none(), "{literal}");
+
+        // A statement that writes is not looked up.
+        let write = run(
+            &mut plugin,
+            &format!("UPDATE public.\"{orders}\" SET total = total RETURNING id"),
+            json!({}),
+        );
+        assert!(write.get("column_sources").is_none(), "{write}");
+
+        // Neither is a query inside the caller's own transaction. A session
+        // reply wraps the query result, next to the transaction state.
+        let session_params = json!({"session_id": session, "manual_commit": true});
+        run(&mut plugin, "BEGIN", session_params.clone());
+        let in_txn = run(
+            &mut plugin,
+            &format!("SELECT id FROM public.\"{customers}\""),
+            session_params,
+        );
+        assert_eq!(in_txn["in_transaction"], json!(true));
+        assert_eq!(in_txn["result"]["rows"], json!([[1]]));
+        assert!(in_txn["result"].get("column_sources").is_none(), "{in_txn}");
+    }));
+    // End the session's transaction first: it still holds a lock on the tables.
+    plugin.call(
+        "execute_query",
+        json!({"params": params, "query": "ROLLBACK", "session_id": session, "manual_commit": true}),
+    );
+    plugin.call("release_session", json!({"session_id": session}));
+    for cleanup in [
+        format!("DROP VIEW public.\"{view}\""),
+        format!("DROP TABLE public.\"{orders}\", public.\"{customers}\""),
+    ] {
+        run(&mut plugin, &cleanup, json!({}));
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}

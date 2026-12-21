@@ -7,6 +7,7 @@ use tokio_postgres::types::{ToSql, Type};
 
 use crate::cancel;
 use crate::client;
+use crate::column_origins;
 use crate::extract::extract_value;
 use crate::models::{inner_params, ConnectionParams};
 use crate::rpc::{error_response, ok_response};
@@ -1452,6 +1453,7 @@ pub(crate) async fn exec_query_on_client(
 ) -> QueryOutcome {
     let in_transaction = transaction.is_open();
     let caller_ends_transaction = transaction.ended_by_caller();
+    let resolve_origins = should_resolve_origins(query, transaction);
     // Check if the statement returns a result set
     if !returns_result_set(query) {
         // Unnamed-statement protocol (`execute_typed`) — pooler-safe under
@@ -1889,14 +1891,24 @@ pub(crate) async fn exec_query_on_client(
             None
         };
 
+        // Origins come from the same statement description as the columns, so
+        // they are only reported when that description is at hand.
+        let column_sources = match prepared.as_ref() {
+            Some(stmt) if resolve_origins => {
+                column_origins::column_sources(pg_client, stmt.columns()).await
+            }
+            _ => None,
+        };
+        let mut result = json!({
+            "columns": columns,
+            "rows": [],
+            "affected_rows": 0,
+            "truncated": false,
+            "pagination": pagination,
+        });
+        insert_column_sources(&mut result, column_sources);
         return QueryOutcome {
-            result: Ok(json!({
-                "columns": columns,
-                "rows": [],
-                "affected_rows": 0,
-                "truncated": false,
-                "pagination": pagination,
-            })),
+            result: Ok(result),
             txn_aborted: false,
         };
     }
@@ -1943,15 +1955,45 @@ pub(crate) async fn exec_query_on_client(
         None
     };
 
+    // Name the tables the columns were read from (one catalog query for the
+    // whole result set). The rows are all read at this point, so the lookup
+    // does not queue behind them on the same client.
+    let column_sources = if resolve_origins {
+        column_origins::column_sources(pg_client, rows[0].columns()).await
+    } else {
+        None
+    };
+    let mut result = json!({
+        "columns": columns,
+        "rows": json_rows,
+        "affected_rows": 0,
+        "truncated": truncated,
+        "pagination": pagination,
+    });
+    insert_column_sources(&mut result, column_sources);
+
     QueryOutcome {
-        result: Ok(json!({
-            "columns": columns,
-            "rows": json_rows,
-            "affected_rows": 0,
-            "truncated": truncated,
-            "pagination": pagination,
-        })),
+        result: Ok(result),
         txn_aborted: false,
+    }
+}
+
+/// Whether the result columns of `query` are resolved to their source tables
+/// (`column_sources`).
+///
+/// Only for statements that read and cannot write ([`reads_only`]): a failed
+/// lookup inside a transaction aborts it, and a statement that writes must not
+/// be rolled back because of a metadata lookup. Never inside the caller's own
+/// open transaction (`OpenTransaction::Open`) for the same reason: the lookup
+/// is a convenience for the grid and must leave that transaction alone.
+pub(crate) fn should_resolve_origins(query: &str, transaction: OpenTransaction) -> bool {
+    transaction != OpenTransaction::Open && reads_only(query)
+}
+
+/// Adds `column_sources` to a result when there is something to report.
+fn insert_column_sources(result: &mut Value, column_sources: Option<Vec<Value>>) {
+    if let (Some(sources), Some(object)) = (column_sources, result.as_object_mut()) {
+        object.insert("column_sources".to_string(), Value::Array(sources));
     }
 }
 
