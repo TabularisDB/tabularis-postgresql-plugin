@@ -5857,6 +5857,387 @@ fn pooler_transport(port: u16) -> Transport {
     }
 }
 
+// --- column_sources (#254) ---------------------------------------------------
+//
+// `execute_query_reports_where_each_result_column_comes_from` in
+// `tests/live_db.rs` covers what the field says. These cover when the lookup
+// runs: after the statement's transaction, on a connection it may cost.
+
+/// Two tables, a function that writes, and one whose write fails at `COMMIT`.
+struct SourcesFixture {
+    params: ConnectionParams,
+    id: String,
+    _cleanup: CleanupOnDrop,
+}
+
+impl SourcesFixture {
+    async fn new() -> Self {
+        let params = import_live_params();
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let cleanup = CleanupOnDrop {
+            params: params.clone(),
+            sql: format!(
+                "DROP FUNCTION IF EXISTS cs_write_{id}(), cs_orphan_{id}(); \
+                 DROP TABLE IF EXISTS cs_log_{id}, cs_child_{id}, cs_b_{id}, cs_a_{id}"
+            ),
+        };
+        crate::client::oneshot_pool_client(&params)
+            .await
+            .unwrap()
+            .batch_execute(&format!(
+                "CREATE TABLE cs_a_{id} (id int PRIMARY KEY); INSERT INTO cs_a_{id} VALUES (1);
+                 CREATE TABLE cs_b_{id} (name text); INSERT INTO cs_b_{id} VALUES ('ann');
+                 CREATE TABLE cs_log_{id} (n int);
+                 CREATE TABLE cs_child_{id}
+                   (a_id int REFERENCES cs_a_{id} DEFERRABLE INITIALLY DEFERRED);
+                 CREATE FUNCTION cs_write_{id}() RETURNS int LANGUAGE sql AS
+                   $$ INSERT INTO cs_log_{id} VALUES (1) RETURNING n $$;
+                 CREATE FUNCTION cs_orphan_{id}() RETURNS int LANGUAGE sql AS
+                   $$ INSERT INTO cs_child_{id} VALUES (999) RETURNING a_id $$;"
+            ))
+            .await
+            .unwrap();
+        Self {
+            params,
+            id,
+            _cleanup: cleanup,
+        }
+    }
+
+    /// The request for `extra` on a direct connection, or with `pooler_mode`
+    /// set, which selects the transaction pooler path on any server.
+    fn request(&self, pooler: bool, extra: serde_json::Value) -> serde_json::Value {
+        let mut request = if pooler {
+            pooler_request(&self.params, "")
+        } else {
+            ro_request(&self.params, "", false)
+        };
+        let fields = extra.as_object().unwrap().clone();
+        request.as_object_mut().unwrap().extend(fields);
+        request
+    }
+
+    fn source(&self, table: &str, column: &str) -> serde_json::Value {
+        serde_json::json!({
+            "schema": "public", "table": format!("{table}_{}", self.id), "column": column,
+        })
+    }
+
+    /// A read that sleeps long enough for [`stall_lookups`] to step in.
+    fn slow_read(&self, columns: &str) -> String {
+        format!(
+            "SELECT id, {columns} pg_sleep(1) IS NULL AS slept FROM cs_a_{}",
+            self.id
+        )
+    }
+
+    async fn writes(&self) -> i64 {
+        crate::client::oneshot_pool_client(&self.params)
+            .await
+            .unwrap()
+            .query_typed_one(&format!("SELECT count(*) FROM cs_log_{}", self.id), &[])
+            .await
+            .unwrap()
+            .get(0)
+    }
+}
+
+/// Waits until the fixture's [`SourcesFixture::slow_read`] is asleep, so it is
+/// past everything it needs the catalog for, then locks a catalog the lookup
+/// reads. The lock lasts until the returned connection is dropped.
+async fn stall_lookups(params: ConnectionParams, id: String) -> deadpool_postgres::Object {
+    let c = crate::client::oneshot_pool_client(&params).await.unwrap();
+    let asleep = format!(
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE wait_event = 'PgSleep' AND query LIKE '%cs_a_{id}%'"
+    );
+    for _ in 0..500 {
+        let n: i64 = c.query_typed_one(&asleep, &[]).await.unwrap().get(0);
+        if n > 0 {
+            c.batch_execute("BEGIN; LOCK TABLE pg_catalog.pg_namespace IN ACCESS EXCLUSIVE MODE")
+                .await
+                .unwrap();
+            return c;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the slow read was never seen running");
+}
+
+/// Whether a lookup is still running on the server, asked over the connection
+/// that holds the lock. Gives a cancel five seconds to arrive.
+async fn a_lookup_keeps_running(locker: &deadpool_postgres::Object) -> bool {
+    for _ in 0..50 {
+        locker
+            .batch_execute("SELECT pg_stat_clear_snapshot()")
+            .await
+            .unwrap();
+        let running: i64 = locker
+            .query_typed_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' \
+                 AND pid <> pg_backend_pid() AND query LIKE '%JOIN pg_catalog.pg_attribute a ON%'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if running == 0 {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    true
+}
+
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn every_path_reports_column_sources_with_and_without_a_transaction_pooler() {
+    use crate::handlers::query::{execute_query, execute_query_batch};
+    use crate::handlers::read_only::execute_read_only_query;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let f = SourcesFixture::new().await;
+    let id = &f.id;
+    let join =
+        format!("SELECT a.id AS a_id, b.name, a.id + 1 AS next FROM cs_a_{id} a, cs_b_{id} b");
+    let joined = json!([f.source("cs_a", "id"), f.source("cs_b", "name"), null]);
+
+    for pooler in [false, true] {
+        let request = f.request(pooler, json!({ "query": join }));
+        let single = execute_query(json!(1), &request).await;
+        assert_eq!(
+            single["result"]["column_sources"], joined,
+            "execute_query, pooler={pooler}: {single}"
+        );
+        let protected = execute_read_only_query(json!(1), &request).await;
+        assert_eq!(
+            protected["result"]["column_sources"], joined,
+            "execute_read_only_query, pooler={pooler}: {protected}"
+        );
+
+        // Each statement keeps its own sources, whatever its neighbours do. The
+        // SELECT after the SET stays on the batch's shared connection.
+        let queries = json!([
+            format!("SELECT id FROM cs_a_{id}"),
+            "SELECT 1/0",
+            format!("SELECT name FROM cs_b_{id}"),
+            "SELECT 1 AS one",
+            "SET extra_float_digits = 3",
+            join,
+        ]);
+        let expected = [
+            json!([f.source("cs_a", "id")]),
+            json!(null),
+            json!([f.source("cs_b", "name")]),
+            json!(null),
+            json!(null),
+            joined.clone(),
+        ];
+        let batch =
+            execute_query_batch(json!(1), &f.request(pooler, json!({ "queries": queries }))).await;
+        let results = batch["result"].as_array().unwrap();
+        assert_eq!(results.len(), expected.len(), "{batch}");
+        for (i, (statement, expected)) in results.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                &statement["result"]["column_sources"], expected,
+                "statement {i}, pooler={pooler}: {statement}"
+            );
+        }
+
+        // Inside the caller's transaction, and in a call that leaves one open,
+        // nothing is looked up.
+        for queries in [
+            json!(["BEGIN", join, "COMMIT"]),
+            json!([join, "BEGIN", "SELECT 1"]),
+        ] {
+            let request = f.request(pooler, json!({ "queries": queries }));
+            let batch = execute_query_batch(json!(1), &request).await;
+            for statement in batch["result"].as_array().unwrap() {
+                assert_eq!(statement["error"], json!(null), "{batch}");
+                assert!(
+                    statement["result"].get("column_sources").is_none(),
+                    "{batch}"
+                );
+            }
+        }
+    }
+}
+
+/// Behind a transaction pooler the plugin commits what a read's functions
+/// wrote. A lookup that fails afterwards must not undo that, nor turn the
+/// result into an error that invites a second run.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn a_failed_or_stalled_lookup_keeps_the_committed_result_behind_a_pooler() {
+    use crate::handlers::query::{execute_query, execute_query_batch};
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    // Without a lock timeout the lookup stalls, with one it fails at once. A
+    // batch looks its columns up on another connection, which the setting does
+    // not reach. It goes last: a real pooler hands its backend to the next client.
+    let lock_timeout = "set_config('lock_timeout', '100ms', false),";
+    for (batch, setup) in [(true, ""), (false, ""), (false, lock_timeout)] {
+        let f = SourcesFixture::new().await;
+        let sql = f.slow_read(&format!("{setup} cs_write_{}(),", f.id));
+        let locker = tokio::spawn(stall_lookups(f.params.clone(), f.id.clone()));
+        let started = std::time::Instant::now();
+        let result = if batch {
+            let request = f.request(true, json!({ "queries": [sql] }));
+            execute_query_batch(json!(1), &request).await["result"][0].clone()
+        } else {
+            execute_query(json!(1), &f.request(true, json!({ "query": sql }))).await
+        };
+        let stalled = started.elapsed().as_secs() >= 5;
+        // Release the lock before asserting: the fixture's cleanup needs it.
+        let locker = locker.await.unwrap();
+        let keeps_running = a_lookup_keeps_running(&locker).await;
+        drop(locker);
+        let writes = f.writes().await;
+
+        let label = format!("batch={batch} setup={setup:?}: {result}");
+        assert_eq!(result["result"]["rows"][0][0], json!(1), "{label}");
+        assert!(
+            result["result"].get("column_sources").is_none(),
+            "the lookup was meant to fail, {label}"
+        );
+        assert_eq!(stalled, setup.is_empty(), "{label}");
+        assert!(!keeps_running, "{label}");
+        assert_eq!(writes, 1, "{label}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn a_failed_commit_behind_a_pooler_is_reported_despite_column_sources() {
+    use crate::handlers::query::{execute_query, execute_query_batch};
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let f = SourcesFixture::new().await;
+    let id = &f.id;
+    let orphan = format!("SELECT id, cs_orphan_{id}() FROM cs_a_{id}");
+
+    let single = execute_query(json!(1), &f.request(true, json!({ "query": orphan }))).await;
+    let error = single["error"]["message"].as_str().unwrap_or_default();
+    assert!(error.contains("COMMIT failed"), "{single}");
+
+    let queries = json!([orphan, format!("SELECT id FROM cs_a_{id}")]);
+    let request = f.request(true, json!({ "queries": queries }));
+    let batch = execute_query_batch(json!(1), &request).await;
+    let error = batch["result"][0]["error"].as_str().unwrap_or_default();
+    assert!(error.contains("COMMIT failed"), "{batch}");
+    assert_eq!(
+        batch["result"][1]["result"]["column_sources"],
+        json!([f.source("cs_a", "id")]),
+        "{batch}"
+    );
+}
+
+/// A lookup that times out is cancelled on the server, and its connection is
+/// closed: the next borrower must neither wait behind it nor meet its cancel.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn a_stalled_lookup_is_cancelled_and_its_connection_is_not_reused() {
+    use crate::handlers::query::{execute_query, execute_query_batch};
+    use crate::handlers::read_only::execute_read_only_query;
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let _small = SmallPool::new().await;
+    let f = SourcesFixture::new().await;
+    for path in ["single", "batch", "protected"] {
+        let before = backend_pid(&writable(&f.params).await).await;
+        let sql = f.slow_read("");
+        let locker = tokio::spawn(stall_lookups(f.params.clone(), f.id.clone()));
+        let started = std::time::Instant::now();
+        let call = async {
+            match path {
+                "single" => {
+                    execute_query(json!(1), &f.request(false, json!({ "query": sql }))).await
+                }
+                "batch" => {
+                    let request = f.request(false, json!({ "queries": ["SELECT 1", sql] }));
+                    execute_query_batch(json!(1), &request).await["result"][1].clone()
+                }
+                _ => {
+                    let request = f.request(false, json!({ "query": sql }));
+                    execute_read_only_query(json!(1), &request).await
+                }
+            }
+        };
+        let response = tokio::time::timeout(std::time::Duration::from_secs(20), call).await;
+        let elapsed = started.elapsed();
+        // Release the lock before asserting: the fixture's cleanup needs it.
+        let locker = locker.await.unwrap();
+        let keeps_running = a_lookup_keeps_running(&locker).await;
+        drop(locker);
+        let after = backend_pid(&writable(&f.params).await).await;
+
+        let response = response
+            .unwrap_or_else(|_| panic!("{path}: the call waits behind its abandoned lookup"));
+        let result = &response["result"];
+        assert_eq!(result["rows"], json!([[1, false]]), "{path}: {response}");
+        assert!(result.get("column_sources").is_none(), "{path}: {response}");
+        assert!(elapsed.as_secs() >= 5, "{path}: it never stalled");
+        assert!(!keeps_running, "{path}: the lookup was not cancelled");
+        assert_ne!(
+            after, before,
+            "{path}: the connection went back to the pool"
+        );
+    }
+}
+
+/// When the first `prepare` fails outside a transaction, the columns of an
+/// empty result come from a second one, and so must their sources. The first
+/// is made to fail the way it does behind a pooler: its statement name is
+/// already taken on the backend (42P05).
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL (PG_PLUGIN_TEST_HOST=127.0.0.1 ... podman 54320)"]
+async fn an_empty_result_keeps_its_column_sources_when_the_first_prepare_fails() {
+    use serde_json::json;
+
+    let _guard = POOLS_TEST_LOCK.lock().await;
+    let _small = SmallPool::new().await;
+    let f = SourcesFixture::new().await;
+
+    // The client library numbers its statements `s0`, `s1`, ...
+    async fn newest_statement(c: &deadpool_postgres::Object) -> i32 {
+        let _held = c.prepare("SELECT 1").await.unwrap();
+        c.query_typed_one(
+            "SELECT max(substr(name, 2)::int) FROM pg_prepared_statements WHERE NOT from_sql",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0)
+    }
+    let c = writable(&f.params).await;
+    let n = newest_statement(&c).await;
+    c.batch_execute(&format!("PREPARE s{} AS SELECT 1", n + 1))
+        .await
+        .unwrap();
+    drop(c);
+
+    let query = format!("SELECT id FROM cs_a_{} WHERE false", f.id);
+    let request = f.request(false, json!({ "query": query }));
+    let response = crate::handlers::query::execute_query(json!(1), &request).await;
+    assert_eq!(
+        newest_statement(&writable(&f.params).await).await,
+        n + 3,
+        "the query was meant to prepare twice"
+    );
+    let result = &response["result"];
+    assert_eq!(result["rows"], json!([]), "{response}");
+    assert_eq!(result["columns"], json!(["id"]), "{response}");
+    assert_eq!(
+        result["column_sources"],
+        json!([f.source("cs_a", "id")]),
+        "{response}"
+    );
+}
+
 /// `pooler_mode = "transaction"` selects the pooler code path against a direct
 /// server, so the shared-pool half of this runs in CI.
 #[tokio::test]

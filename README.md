@@ -279,11 +279,21 @@ has in the query, so there is no `table_alias`.
 ```
 
 The origins come from the table OID and attribute number in PostgreSQL's row
-description, resolved with one catalog query per result. The field is left out
-when no column resolves, when the lookup fails or takes more than five seconds,
-for a statement that writes, and inside a transaction the caller opened with a
-session, so a lookup never fails a query or touches a transaction. A column of
-a view reports the view itself as its table.
+description, resolved with one catalog query per call after the statements have
+run. Behind a transaction pooler that is after the plugin's own `COMMIT`, so a
+lookup never fails a query or undoes what it did. The field is left out:
+
+- when no column resolves, or an empty result comes without `columns` (as it can
+  behind a transaction pooler)
+- when the lookup fails or takes more than five seconds (it is then cancelled
+  and its connection closed)
+- for a statement the plugin can't tell is read-only. That includes a read with
+  `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `INTO` as a word anywhere in its
+  text, such as `WHERE status = 'delete'`
+- inside a transaction the caller opened, and for every result of a call that
+  leaves one open
+
+A column of a view reports the view itself as its table.
 
 ### Protected read-only queries
 

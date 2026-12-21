@@ -12,6 +12,11 @@
 //! optional, additive field: an absent field means "origin unknown", and the
 //! host keeps every column read-only. A failed lookup therefore never fails
 //! the query, it only omits the field.
+//!
+//! The statement and the lookup are kept apart: `exec_query_on_client` only
+//! notes the OIDs, and its callers look them up once the transaction the
+//! statement ran in is over. A failed lookup then has no transaction to abort,
+//! and one that times out can take its connection with it.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -21,11 +26,15 @@ use serde_json::{json, Value};
 use tokio_postgres::Column;
 
 /// Upper bound for the catalog lookup. The query is tiny, so this only guards
-/// against a wedged connection; the result is then reported without origins.
+/// against a wedged connection or a locked catalog. The result is then reported
+/// without origins, and the caller must not use the connection again.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `(table oid, attribute number)` as reported for one result column.
 pub type ColumnOrigin = (Option<u32>, Option<i16>);
+
+/// The names the catalog has for the keys of one or more result sets.
+pub type ResolvedOrigins = HashMap<(u32, i16), ResolvedOrigin>;
 
 /// Names resolved from the catalog for one `(table oid, attribute number)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,7 +93,7 @@ pub fn lookup_sql(keys: &[(u32, i16)]) -> String {
 /// when no column resolved at all, so the field is left out.
 pub fn build_column_sources(
     origins: &[ColumnOrigin],
-    resolved: &HashMap<(u32, i16), ResolvedOrigin>,
+    resolved: &ResolvedOrigins,
 ) -> Option<Vec<Value>> {
     let sources: Vec<Value> = origins
         .iter()
@@ -105,14 +114,18 @@ pub fn build_column_sources(
     sources.iter().any(|s| !s.is_null()).then_some(sources)
 }
 
-/// Looks the keys up in the catalog. Any failure yields an empty map.
-async fn resolve_origins(
-    client: &PgClient,
-    keys: &[(u32, i16)],
-) -> HashMap<(u32, i16), ResolvedOrigin> {
-    let mut out = HashMap::new();
+/// Looks `keys` up in the catalog. A lookup that fails yields an empty map: the
+/// server has answered, so the connection is still good.
+///
+/// `None` means the lookup timed out. Its statement may still be running, so
+/// `client` must be discarded with a server-side cancel, as
+/// [`Discard`](crate::handlers::read_only::Discard) does when it is dropped.
+///
+/// Must not run inside a transaction that still has something to commit.
+pub(crate) async fn lookup(client: &PgClient, keys: &[(u32, i16)]) -> Option<ResolvedOrigins> {
+    let mut out = ResolvedOrigins::new();
     if keys.is_empty() {
-        return out;
+        return Some(out);
     }
     let rows = match tokio::time::timeout(
         LOOKUP_TIMEOUT,
@@ -123,11 +136,11 @@ async fn resolve_origins(
         Ok(Ok(rows)) => rows,
         Ok(Err(e)) => {
             log::debug!("column origin lookup failed: {e}");
-            return out;
+            return Some(out);
         }
         Err(_) => {
-            log::debug!("column origin lookup timed out");
-            return out;
+            log::warn!("PostgreSQL: column origin lookup timed out, closing the connection");
+            return None;
         }
     };
     for row in rows {
@@ -152,17 +165,19 @@ async fn resolve_origins(
             },
         );
     }
-    out
+    Some(out)
 }
 
-/// The `column_sources` value for a result set whose columns are `columns`, or
-/// `None` when no column maps to a table column or the lookup failed.
-pub async fn column_sources(client: &PgClient, columns: &[Column]) -> Option<Vec<Value>> {
-    let origins = origins_of(columns);
-    let keys = lookup_keys(&origins);
-    if keys.is_empty() {
-        return None;
+/// Adds `column_sources` to `result` when at least one column has a name.
+pub fn insert_column_sources(
+    result: &mut Value,
+    origins: &[ColumnOrigin],
+    resolved: &ResolvedOrigins,
+) {
+    if let (Some(sources), Some(object)) = (
+        build_column_sources(origins, resolved),
+        result.as_object_mut(),
+    ) {
+        object.insert("column_sources".to_string(), Value::Array(sources));
     }
-    let resolved = resolve_origins(client, &keys).await;
-    build_column_sources(&origins, &resolved)
 }

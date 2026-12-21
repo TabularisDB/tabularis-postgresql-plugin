@@ -13,10 +13,9 @@
 use super::{
     build_search_path_sql, error_aborts_open_txn_inner, in_transaction_after_outcome,
     manual_commit_without_session, raw_explain_output, reads_only, returns_result_set,
-    sets_session_local_state, should_resolve_origins, should_short_circuit_on_prepare_err,
-    starts_manual_transaction, strip_leading_sql_comments, supports_trailing_limit_clause,
-    transaction_effect, travels_with_search_path, OpenTransaction, TabSession, TransactionEffect,
-    PREPEND_SEARCH_PATH_SQL,
+    sets_session_local_state, should_short_circuit_on_prepare_err, starts_manual_transaction,
+    strip_leading_sql_comments, supports_trailing_limit_clause, transaction_effect,
+    travels_with_search_path, TabSession, TransactionEffect, PREPEND_SEARCH_PATH_SQL,
 };
 use crate::models::ConnectionParams;
 
@@ -1001,48 +1000,4 @@ fn tab_session_reads_the_manual_commit_flag() {
         Some(false)
     );
     assert_eq!(TabSession::from_params(&serde_json::json!({})), None);
-}
-
-#[test]
-fn origins_are_resolved_for_plain_reads_outside_the_callers_transaction() {
-    for query in [
-        "SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id",
-        "WITH recent AS (SELECT * FROM orders) SELECT * FROM recent",
-        "-- note\nSELECT 1",
-    ] {
-        assert!(
-            should_resolve_origins(query, OpenTransaction::None),
-            "{query}"
-        );
-        // The plugin's own read-only transaction is fine: a failed lookup only
-        // aborts a transaction that holds no write.
-        assert!(
-            should_resolve_origins(query, OpenTransaction::EndedByCaller),
-            "{query}"
-        );
-    }
-}
-
-#[test]
-fn origins_are_not_resolved_inside_the_callers_own_transaction() {
-    assert!(!should_resolve_origins(
-        "SELECT * FROM orders",
-        OpenTransaction::Open
-    ));
-}
-
-#[test]
-fn origins_are_not_resolved_for_statements_that_write() {
-    for query in [
-        "UPDATE orders SET total = 0 RETURNING id",
-        "INSERT INTO orders (id) VALUES (1) RETURNING id",
-        "WITH gone AS (DELETE FROM orders RETURNING id) SELECT id FROM gone",
-        "SELECT id INTO TEMP copy FROM orders",
-        "CREATE TABLE t AS SELECT 1",
-    ] {
-        assert!(
-            !should_resolve_origins(query, OpenTransaction::None),
-            "{query}"
-        );
-    }
 }

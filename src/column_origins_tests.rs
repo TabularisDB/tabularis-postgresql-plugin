@@ -3,9 +3,11 @@
 
 use std::collections::HashMap;
 
-use serde_json::json;
+use serde_json::{json, Value};
 
-use crate::column_origins::{build_column_sources, lookup_keys, lookup_sql, ResolvedOrigin};
+use crate::column_origins::{
+    build_column_sources, insert_column_sources, lookup_keys, lookup_sql, ResolvedOrigin,
+};
 
 fn resolved() -> HashMap<(u32, i16), ResolvedOrigin> {
     let origin = |table: &str, column: &str| ResolvedOrigin {
@@ -83,4 +85,24 @@ fn an_unresolved_origin_is_null_and_nothing_resolved_leaves_the_field_out() {
     assert!(build_column_sources(&[(Some(99999), Some(1))], &resolved()).is_none());
     assert!(build_column_sources(&[(Some(0), Some(0))], &resolved()).is_none());
     assert!(build_column_sources(&[], &resolved()).is_none());
+}
+
+/// The rows can be the whole of a large result, so the field is added to the
+/// object that holds them rather than to a copy (#252).
+#[test]
+fn the_field_is_added_without_copying_the_rows() {
+    let rows = |result: &Value| result["rows"].as_array().unwrap().as_ptr();
+    let mut result = json!({ "columns": ["id"], "rows": [[1], [2]] });
+    let before = rows(&result);
+    insert_column_sources(&mut result, &[(Some(16384), Some(1))], &resolved());
+    assert_eq!(rows(&result), before);
+    assert_eq!(
+        result["column_sources"],
+        json!([{"schema": "public", "table": "orders", "column": "id"}])
+    );
+
+    // Nothing to report: the field stays away.
+    let mut literal = json!({ "columns": ["one"], "rows": [[1]] });
+    insert_column_sources(&mut literal, &[(None, None)], &resolved());
+    assert!(literal.get("column_sources").is_none(), "{literal}");
 }

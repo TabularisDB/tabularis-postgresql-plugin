@@ -3977,6 +3977,22 @@ fn execute_query_reports_where_each_result_column_comes_from() {
         );
         assert!(write.get("column_sources").is_none(), "{write}");
 
+        // Nor is one that returns a result set, whether its columns come from a
+        // row or, without one, from the statement description.
+        for (filter, rows) in [("id = 10", json!([[10]])), ("false", json!([]))] {
+            let write = run(
+                &mut plugin,
+                &format!(
+                    "WITH touched AS (UPDATE public.\"{orders}\" SET total = total \
+                     WHERE {filter} RETURNING id) SELECT id FROM touched"
+                ),
+                json!({}),
+            );
+            assert_eq!(write["columns"], json!(["id"]), "{write}");
+            assert_eq!(write["rows"], rows, "{write}");
+            assert!(write.get("column_sources").is_none(), "{write}");
+        }
+
         // Neither is a query inside the caller's own transaction. A session
         // reply wraps the query result, next to the transaction state.
         let session_params = json!({"session_id": session, "manual_commit": true});
@@ -3984,11 +4000,22 @@ fn execute_query_reports_where_each_result_column_comes_from() {
         let in_txn = run(
             &mut plugin,
             &format!("SELECT id FROM public.\"{customers}\""),
-            session_params,
+            session_params.clone(),
         );
         assert_eq!(in_txn["in_transaction"], json!(true));
         assert_eq!(in_txn["result"]["rows"], json!([[1]]));
         assert!(in_txn["result"].get("column_sources").is_none(), "{in_txn}");
+        let empty_in_txn = run(
+            &mut plugin,
+            &format!("SELECT id FROM public.\"{customers}\" WHERE false"),
+            session_params,
+        );
+        assert_eq!(empty_in_txn["result"]["columns"], json!(["id"]));
+        assert_eq!(empty_in_txn["result"]["rows"], json!([]));
+        assert!(
+            empty_in_txn["result"].get("column_sources").is_none(),
+            "{empty_in_txn}"
+        );
     }));
     // End the session's transaction first: it still holds a lock on the tables.
     plugin.call(
