@@ -42,6 +42,7 @@ SELECT
     query::text AS query
 FROM pg_stat_activity
 WHERE pid <> pg_backend_pid()
+  AND backend_type = 'client backend'
 ORDER BY duration_ms DESC NULLS LAST, pid ASC
 "#;
 
@@ -112,6 +113,13 @@ pub(crate) fn non_empty_opt(value: Option<String>) -> Option<String> {
             Some(trimmed.to_string())
         }
     })
+}
+
+/// Normalize `pg_stat_activity.query`, dropping empty strings and PostgreSQL's
+/// `"<insufficient privilege>"` placeholder returned for other users' sessions
+/// when the caller is not a superuser or member of `pg_read_all_stats`.
+pub(crate) fn normalize_pg_query(value: Option<String>) -> Option<String> {
+    non_empty_opt(value).filter(|q| q != "<insufficient privilege>")
 }
 
 /// Format session state with optional wait event context (e.g. `active (Lock:transactionid)`).
@@ -210,7 +218,7 @@ fn map_session_rows(rows: Vec<tokio_postgres::Row>) -> Vec<ServerSession> {
                 .ok()
                 .flatten()
                 .and_then(|v| u64::try_from(v).ok());
-            let query: Option<String> = non_empty_opt(row.try_get(9).ok().flatten());
+            let query: Option<String> = normalize_pg_query(row.try_get(9).ok().flatten());
 
             ServerSession {
                 id,

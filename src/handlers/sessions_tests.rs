@@ -1,8 +1,9 @@
 use crate::models::{BlockingWaitsStatus, ServerSessionWait};
 
 use super::{
-    classify_pg_wait_error, finalize_waits, format_session_state, non_empty_opt, parse_pg_pid,
-    PG_BLOCKING_WAITS_SQL, PG_LEGACY_SESSIONS_SQL, PG_SESSIONS_SQL,
+    classify_pg_wait_error, finalize_waits, format_session_state, non_empty_opt,
+    normalize_pg_query, parse_pg_pid, PG_BLOCKING_WAITS_SQL, PG_LEGACY_SESSIONS_SQL,
+    PG_SESSIONS_SQL,
 };
 
 #[test]
@@ -53,6 +54,24 @@ fn drops_empty_optional_strings() {
     assert_eq!(non_empty_opt(None), None);
     assert_eq!(non_empty_opt(Some("   ".into())), None);
     assert_eq!(non_empty_opt(Some(" app ".into())), Some("app".into()));
+}
+
+#[test]
+fn strips_insufficient_privilege_query_placeholder() {
+    assert_eq!(
+        normalize_pg_query(Some("<insufficient privilege>".into())),
+        None
+    );
+    assert_eq!(
+        normalize_pg_query(Some("  <insufficient privilege>  ".into())),
+        None
+    );
+    assert_eq!(normalize_pg_query(Some("   ".into())), None);
+    assert_eq!(normalize_pg_query(None), None);
+    assert_eq!(
+        normalize_pg_query(Some("SELECT 1".into())),
+        Some("SELECT 1".into())
+    );
 }
 
 #[test]
@@ -118,6 +137,7 @@ fn classifies_postgres_wait_errors_by_sqlstate_and_message() {
 #[test]
 fn session_and_wait_queries_exclude_observer_backend() {
     assert!(PG_SESSIONS_SQL.contains("pid <> pg_backend_pid()"));
+    assert!(PG_SESSIONS_SQL.contains("backend_type = 'client backend'"));
     assert!(PG_LEGACY_SESSIONS_SQL.contains("pid <> pg_backend_pid()"));
     assert!(PG_BLOCKING_WAITS_SQL.contains("a.pid <> pg_backend_pid()"));
     assert!(PG_BLOCKING_WAITS_SQL.contains("blocker_pid <> pg_backend_pid()"));
