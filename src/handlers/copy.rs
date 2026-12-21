@@ -29,7 +29,9 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use crate::extract::extract_value_lossless;
-use crate::handlers::query::{apply_search_path_local, returns_result_set};
+use crate::handlers::query::{
+    apply_search_path_local, base_search_path, returns_result_set, BaseSearchPath,
+};
 use crate::models::{inner_params, ConnectionParams};
 use crate::session;
 use crate::utils::pagination::{build_paginated_query, trim_statement_end};
@@ -332,6 +334,10 @@ async fn run_one_shot(
     let cancel_guard = crate::cancel::CancelGuard::reserve(id.as_u64());
     let pg_client = read_client(conn_params).await?;
     cancel_guard.attach(&pg_client, conn_params.clone());
+    let base = match schema {
+        Some(_) => base_search_path(conn_params, &pg_client).await?,
+        None => BaseSearchPath::SnapshotOrLive,
+    };
 
     pg_client
         .batch_execute("BEGIN READ ONLY")
@@ -345,7 +351,7 @@ async fn run_one_shot(
             .await
             .map_err(|e| format!("read_rows: setup failed: {}", client::format_pg_error(&e)))?;
         if let Some(schema) = &schema {
-            apply_search_path_local(&pg_client, schema).await?;
+            apply_search_path_local(&pg_client, schema, base).await?;
         }
         let paged =
             build_paginated_query(query, page_size, u32::try_from(page).unwrap_or(u32::MAX));
@@ -407,14 +413,20 @@ async fn run_snapshot(
 
     // First page: open a fresh connection and BEGIN the snapshot. Subsequent
     // pages: reuse the pinned connection (its transaction is already open).
-    let pg_client = match pinned {
+    // The server version is read on the first page only, before `BEGIN`, so it
+    // takes no part in the snapshot; later pages never set the path.
+    let (pg_client, base) = match pinned {
         Some(client) => {
             cancel_guard.attach(&client, conn_params.clone());
-            client
+            (client, BaseSearchPath::SnapshotOrLive)
         }
         None => {
             let client = read_client(conn_params).await?;
             cancel_guard.attach(&client, conn_params.clone());
+            let base = match schema {
+                Some(_) => base_search_path(conn_params, &client).await?,
+                None => BaseSearchPath::SnapshotOrLive,
+            };
             client.batch_execute(BEGIN_SNAPSHOT).await.map_err(|e| {
                 // The connection is not yet pinned; on error it returns to the
                 // pool. (BEGIN failure is rare: server-side misconfig.)
@@ -423,7 +435,7 @@ async fn run_snapshot(
                     client::format_pg_error(&e)
                 )
             })?;
-            client
+            (client, base)
         }
     };
 
@@ -465,7 +477,7 @@ async fn run_snapshot(
                 .await
                 .map_err(|e| format!("read_rows: setup failed: {}", client::format_pg_error(&e)))?;
             if let Some(schema) = &schema {
-                apply_search_path_local(&pg_client, schema).await?;
+                apply_search_path_local(&pg_client, schema, base).await?;
             }
             // The lexer-based trim drops trailing comments, `;` and whitespace
             // (#214, #220 item 7, #222, #225: `select 1 -- c\n`). `describe_columns`
