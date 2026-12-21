@@ -546,6 +546,36 @@ fn binary_digest(bin: &str) -> String {
     })
 }
 
+/// `BENCH_REVISION`, else the commit of the checkout the binary sits in
+/// (which, when comparing, is not this harness's), marked `-dirty` when
+/// that checkout has uncommitted changes.
+fn revision(bin: &str) -> String {
+    if let Ok(revision) = std::env::var("BENCH_REVISION") {
+        return revision;
+    }
+    let dir = std::path::Path::new(bin)
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    match git(&["rev-parse", "--short", "HEAD"]) {
+        Some(head) if git(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty()) => {
+            format!("{head}-dirty")
+        }
+        Some(head) => head,
+        None => "unknown".into(),
+    }
+}
+
 #[test]
 #[ignore = "benchmark: needs a live PostgreSQL and POSTGRES_PLUGIN_BIN (see docs/benchmark.md)"]
 fn benchmark_paged_and_unlimited_queries() {
@@ -603,7 +633,7 @@ fn benchmark_paged_and_unlimited_queries() {
          | Mode | OK | Rows | Response bytes | Startup ms | Latency ms | Peak RSS MiB |\n\
          | --- | --- | --- | --- | --- | --- | --- |\n",
         binary_digest(&bin),
-        env_or("BENCH_REVISION", "unrecorded"),
+        revision(&bin),
         server_version(&bin, timeout),
         env_or("PGHOST", "127.0.0.1"),
         env_or("PGPORT", "54320"),

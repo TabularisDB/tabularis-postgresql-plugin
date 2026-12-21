@@ -67,8 +67,10 @@ POSTGRES_PLUGIN_BIN=target/release/postgresql-plugin \
 ```
 
 The Markdown report goes to stderr. Set `BENCH_REPORT=path.md` to also
-write it to a file, and `BENCH_REVISION=$(git rev-parse --short HEAD)` to
-record the source revision. Connection settings come from `PGHOST`,
+write it to a file. The source revision is the commit of the git checkout
+the binary was built in, with `-dirty` added when that checkout has
+uncommitted changes. Set `BENCH_REVISION` to override it, for example for a
+binary copied out of its checkout. Connection settings come from `PGHOST`,
 `PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE`, with `ssl_mode` pinned to
 `disable`. The report records the binary path and a SHA-256 prefix of the
 binary, the PostgreSQL version and endpoint, the OS, CPU model, logical CPU
