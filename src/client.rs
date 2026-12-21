@@ -1294,12 +1294,26 @@ fn resolve_ssl_mode(ssl_mode: Option<&str>) -> Option<SslMode> {
 /// `build_tls_connector` makes provider installation independent of which
 /// branch runs first. Matches the builtin driver's
 /// `ensure_rustls_crypto_provider` (`src-tauri/src/pool_manager.rs`).
-fn ensure_rustls_crypto_provider() {
+fn ensure_rustls_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     use std::sync::Once;
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
+    rustls::crypto::CryptoProvider::get_default()
+        .expect("installed above")
+        .clone()
+}
+
+/// A `ClientConfig` builder with `provider` and rustls's default protocol
+/// versions (TLS 1.2 and 1.3). This is exactly what `ClientConfig::builder()`
+/// did; rustls 0.23.49 deprecates it for not naming the provider.
+fn client_config_builder(
+    provider: &std::sync::Arc<rustls::crypto::CryptoProvider>,
+) -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, String> {
+    rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("Failed to configure TLS protocol versions: {e}"))
 }
 
 /// Build a rustls ClientConfig. `verify-ca`/`verify-full` validate the
@@ -1318,7 +1332,7 @@ fn ensure_rustls_crypto_provider() {
 /// error (matching the builtin's `parse_postgres_ssl_mode`), rather than
 /// silently falling through to platform cert validation.
 fn build_tls_connector(params: &ConnectionParams) -> Result<rustls::ClientConfig, String> {
-    ensure_rustls_crypto_provider();
+    let provider = ensure_rustls_crypto_provider();
     use rustls_platform_verifier::BuilderVerifierExt;
 
     // Normalize once: trim + lowercase + treat trimmed-empty as unset, so all
@@ -1367,7 +1381,7 @@ fn build_tls_connector(params: &ConnectionParams) -> Result<rustls::ClientConfig
             let ca_path = user_ca.expect("checked above: verify-ca requires ssl_ca");
             let roots = load_roots_from_pem(ca_path)?;
             let verifier = VerifyCaCertVerifier::new(roots)?;
-            let builder = rustls::ClientConfig::builder()
+            let builder = client_config_builder(&provider)?
                 .dangerous()
                 .with_custom_certificate_verifier(std::sync::Arc::new(verifier));
             match client_auth {
@@ -1382,15 +1396,17 @@ fn build_tls_connector(params: &ConnectionParams) -> Result<rustls::ClientConfig
             // Without: use the platform trust store (full validation).
             let builder = if let Some(ca_path) = user_ca {
                 let roots = load_roots_from_pem(ca_path)?;
-                let verifier =
-                    rustls::client::WebPkiServerVerifier::builder(std::sync::Arc::new(roots))
-                        .build()
-                        .map_err(|e| format!("Failed to build certificate verifier: {e}"))?;
-                rustls::ClientConfig::builder()
+                let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                    std::sync::Arc::new(roots),
+                    provider.clone(),
+                )
+                .build()
+                .map_err(|e| format!("Failed to build certificate verifier: {e}"))?;
+                client_config_builder(&provider)?
                     .dangerous()
                     .with_custom_certificate_verifier(verifier)
             } else {
-                rustls::ClientConfig::builder()
+                client_config_builder(&provider)?
                     .with_platform_verifier()
                     .map_err(|e| format!("Failed to build platform TLS verifier: {e}"))?
             };
@@ -1411,7 +1427,7 @@ fn build_tls_connector(params: &ConnectionParams) -> Result<rustls::ClientConfig
         // the builtin accepts.
         None | Some("require" | "prefer" | "allow") => {
             let verifier = NoCertVerifier::new();
-            let builder = rustls::ClientConfig::builder()
+            let builder = client_config_builder(&provider)?
                 .dangerous()
                 .with_custom_certificate_verifier(std::sync::Arc::new(verifier));
             match client_auth {
