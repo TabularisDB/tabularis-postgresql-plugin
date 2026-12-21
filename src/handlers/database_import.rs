@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 use crate::cancel;
 use crate::client;
 use crate::handlers::query::{
-    leading_keywords, search_path_local_sql, transaction_effect, TransactionEffect,
+    leading_keywords, search_path_local_sql, transaction_effect, BaseSearchPath, TransactionEffect,
 };
 use crate::models::{inner_params, ConnectionParams};
 use crate::rpc::{error_response, ok_response};
@@ -583,7 +583,17 @@ pub(crate) async fn import_on_client(
     // Read the base search_path before `BEGIN`: the read is a query, and a query
     // takes the transaction's snapshot, after which a file's own
     // `SET TRANSACTION ISOLATION LEVEL` would be refused.
-    let search_path_sql = search_path_local_sql(pg_client, schema).await?;
+    let server_version: i32 = pg_client
+        .query_typed_one("SELECT current_setting('server_version_num')::int4", &[])
+        .await
+        .map_err(|e| client::format_pg_error(&e))?
+        .try_get(0)
+        .map_err(|e| client::format_pg_error(&e))?;
+    // Before 9.6 the live path: on this fresh connection it is the base the
+    // hook would store, and behind a pooler this read may reach a backend
+    // whose hook never ran.
+    let base = BaseSearchPath::new(server_version, false);
+    let search_path_sql = search_path_local_sql(pg_client, schema, base).await?;
     pg_client
         .batch_execute("BEGIN")
         .await

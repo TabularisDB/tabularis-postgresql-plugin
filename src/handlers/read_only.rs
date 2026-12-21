@@ -10,8 +10,9 @@ use tokio_postgres::SimpleQueryMessage;
 use crate::cancel;
 use crate::client;
 use crate::handlers::query::{
-    apply_search_path_local, exec_query_on_client, exec_query_pooled_txn, leading_keywords,
-    returns_result_set, transaction_effect, OpenTransaction, TransactionEffect,
+    apply_search_path_local, base_search_path, exec_query_on_client, exec_query_pooled_txn,
+    leading_keywords, returns_result_set, transaction_effect, BaseSearchPath, OpenTransaction,
+    TransactionEffect,
 };
 use crate::models::{inner_params, ConnectionParams};
 use crate::rpc::{error_response, ok_response};
@@ -84,6 +85,12 @@ pub(crate) async fn exec_on_shared_pool_with(
     let mut in_flight = Discard::new(pg_client, req.params.clone());
     let pg_client = in_flight.client();
 
+    // Read before the protected transaction opens, so it adds no statement to it.
+    let base = match req.schema {
+        Some(_) => base_search_path(&req.params, pg_client).await?,
+        None => BaseSearchPath::SnapshotOrLive,
+    };
+
     // An early return from here on drops `in_flight` un-released, which
     // discards the connection: it may be inside an open transaction.
     let baseline = begin_protected_with(pg_client, begin_sql).await?;
@@ -94,7 +101,7 @@ pub(crate) async fn exec_on_shared_pool_with(
     let outcome = if cancel_guard.is_cancelled() {
         Err(CANCELLED_MESSAGE.to_string())
     } else {
-        run_protected(pg_client, req).await
+        run_protected(pg_client, req, base).await
     };
 
     // Always end the transaction, whether the query succeeded or failed. A
@@ -117,9 +124,13 @@ pub(crate) async fn exec_on_shared_pool_with(
 /// Matches the text of a cancelled statement (SQLSTATE 57014).
 pub(crate) const CANCELLED_MESSAGE: &str = "ERROR: canceling statement due to user request";
 
-async fn run_protected(pg_client: &PgClient, req: &ReadOnlyRequest) -> Result<Value, String> {
+async fn run_protected(
+    pg_client: &PgClient,
+    req: &ReadOnlyRequest,
+    base: BaseSearchPath,
+) -> Result<Value, String> {
     if let Some(schema) = req.schema.as_deref() {
-        apply_search_path_local(pg_client, schema).await?;
+        apply_search_path_local(pg_client, schema, base).await?;
     }
     let outcome = exec_query_on_client(
         pg_client,

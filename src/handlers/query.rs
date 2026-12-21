@@ -165,6 +165,12 @@ async fn run_batch_in_session(
     // transaction and change what the rest of it sees. Otherwise it is set
     // ahead of the first statement, or with it (see `with_search_path`).
     let mut pending_search_path = schema.filter(|_| !reused);
+    // Which SQL sets the path depends on the server version. Read only when a
+    // path is set, so a reused connection's open transaction sees no query.
+    let base = match pending_search_path {
+        Some(_) => base_search_path(conn_params, &pg_client).await?,
+        None => BaseSearchPath::SnapshotOrLive,
+    };
 
     // Manual commit: every statement joins the session's transaction, so one
     // starts before any statement that finds none open. That is checked per
@@ -175,7 +181,8 @@ async fn run_batch_in_session(
     let mut results: Vec<Value> = Vec::new();
     for query in queries {
         if starts_manual_transaction(manual_commit, in_transaction, query) {
-            begin_manual_transaction(&pg_client, conn_params, pending_search_path.take()).await?;
+            begin_manual_transaction(&pg_client, conn_params, pending_search_path.take(), base)
+                .await?;
             in_transaction = true;
         }
         let start = Instant::now();
@@ -183,7 +190,7 @@ async fn run_batch_in_session(
         let search_path_with_query = match pending_search_path.take() {
             Some(s) if travels_with_search_path(conn_params, query) => Some(s),
             Some(s) => {
-                apply_search_path(&pg_client, s).await?;
+                apply_search_path(&pg_client, s, base).await?;
                 None
             }
             None => None,
@@ -325,7 +332,7 @@ async fn run_batch_in_session(
                 // Only a direct connection gets here with a path to send
                 // along: `travels_with_search_path` refuses a pooler.
                 match search_path_with_query {
-                    Some(s) => with_search_path(&pg_client, s, run).await?,
+                    Some(s) => with_search_path(&pg_client, s, base, run).await?,
                     None => run.await,
                 }
             };
@@ -419,10 +426,11 @@ async fn begin_manual_transaction(
     pg_client: &PgClient,
     conn_params: &ConnectionParams,
     search_path: Option<&str>,
+    base: BaseSearchPath,
 ) -> Result<(), String> {
     let pooler = conn_params.is_transaction_pooler();
     if let Some(schema) = search_path.filter(|_| !pooler) {
-        apply_search_path(pg_client, schema).await?;
+        apply_search_path(pg_client, schema, base).await?;
     }
     pg_client.batch_execute("BEGIN").await.map_err(|e| {
         format!(
@@ -431,7 +439,7 @@ async fn begin_manual_transaction(
         )
     })?;
     if let Some(schema) = search_path.filter(|_| pooler) {
-        apply_search_path_local(pg_client, schema).await?;
+        apply_search_path_local(pg_client, schema, base).await?;
     }
     Ok(())
 }
@@ -622,6 +630,10 @@ async fn exec_query(
 
     // Set search_path if schema is specified, in the statement's own round
     // trip where that is safe (see `with_search_path`).
+    let base = match schema {
+        Some(_) => base_search_path(conn_params, &pg_client).await?,
+        None => BaseSearchPath::SnapshotOrLive,
+    };
     let run = exec_query_on_client(
         &pg_client,
         query,
@@ -633,10 +645,10 @@ async fn exec_query(
     );
     let outcome = match schema {
         Some(s) if travels_with_search_path(conn_params, query) => {
-            with_search_path(&pg_client, s, run).await?
+            with_search_path(&pg_client, s, base, run).await?
         }
         Some(s) => {
-            apply_search_path(&pg_client, s).await?;
+            apply_search_path(&pg_client, s, base).await?;
             run.await
         }
         None => run.await,
@@ -917,8 +929,12 @@ pub(crate) async fn exec_query_pooled_txn(
     // timeout means the pooler wedged; the one-shot client drops and its
     // connection (and stale caches) dies regardless of the COMMIT/ROLLBACK
     // below.
-    match tokio::time::timeout(
-        POOLED_TXN_TIMEOUT,
+    match tokio::time::timeout(POOLED_TXN_TIMEOUT, async {
+        // Read before the pinned transaction opens, so it adds no statement to it.
+        let schema = match schema {
+            Some(s) => Some((s, base_search_path(conn_params, &pg_client).await?)),
+            None => None,
+        };
         pin_pooled_txn(
             &pg_client,
             query,
@@ -926,8 +942,9 @@ pub(crate) async fn exec_query_pooled_txn(
             page,
             schema,
             read_only.then_some(&cancel_guard),
-        ),
-    )
+        )
+        .await
+    })
     .await
     {
         Ok(inner) => inner,
@@ -956,12 +973,14 @@ pub(crate) async fn exec_query_pooled_txn(
 /// server aborts any leftover transaction when the connection closes, so the
 /// explicit rollback is belt-and-suspenders — but explicit is cheaper than
 /// relying on that.
+///
+/// `schema` comes with its [`BaseSearchPath`], for [`apply_search_path_local`].
 async fn pin_pooled_txn(
     pg_client: &PgClient,
     query: &str,
     limit: Option<u32>,
     page: u32,
-    schema: Option<&str>,
+    schema: Option<(&str, BaseSearchPath)>,
     protected_call: Option<&cancel::CancelGuard>,
 ) -> Result<Value, String> {
     let read_only = protected_call.is_some();
@@ -1041,7 +1060,7 @@ async fn run_pinned_body(
     query: &str,
     limit: Option<u32>,
     page: u32,
-    schema: Option<&str>,
+    schema: Option<(&str, BaseSearchPath)>,
     read_only: bool,
 ) -> Result<Value, String> {
     // Clear stale server-side prepared statements left by a previous
@@ -1056,8 +1075,8 @@ async fn run_pinned_body(
     // reassignment — and since the backend is pinned for the transaction,
     // the `SET LOCAL` is guaranteed to land on the same backend that runs
     // the query.
-    if let Some(s) = schema {
-        apply_search_path_local(pg_client, s).await?;
+    if let Some((s, base)) = schema {
+        apply_search_path_local(pg_client, s, base).await?;
     }
 
     // Pre-resolve result column types while the backend is pinned. This is
@@ -1138,8 +1157,9 @@ async fn run_pinned_body(
 pub(crate) async fn apply_search_path_local(
     pg_client: &PgClient,
     schema: &str,
+    base: BaseSearchPath,
 ) -> Result<(), String> {
-    let set_path = search_path_local_sql(pg_client, schema).await?;
+    let set_path = search_path_local_sql(pg_client, schema, base).await?;
     pg_client
         .batch_execute(&set_path)
         .await
@@ -1154,10 +1174,11 @@ pub(crate) async fn apply_search_path_local(
 pub(crate) async fn search_path_local_sql(
     pg_client: &PgClient,
     schema: &str,
+    base: BaseSearchPath,
 ) -> Result<String, String> {
     let read = pg_client
         .query_typed_one(
-            "SELECT current_setting($1, true), current_setting('search_path')",
+            read_search_path_sql(base),
             &[(
                 &client::BASE_SEARCH_PATH_GUC as &(dyn ToSql + Sync),
                 Type::TEXT,
@@ -1184,6 +1205,65 @@ pub(crate) async fn search_path_local_sql(
     })?;
     let current = snapshot.unwrap_or(live);
     Ok(build_search_path_sql(schema, &current, true))
+}
+
+/// `current_setting(name, true)`, which returns NULL for a setting that was
+/// never set instead of failing, arrived in PostgreSQL 9.6 (#248).
+const MISSING_OK_CURRENT_SETTING_VERSION: i32 = 90_600;
+
+/// Where a call reads the connection's base `search_path` from (#248).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BaseSearchPath {
+    /// 9.6 and later: the snapshot the connection stored, or the live path
+    /// where it stored none.
+    SnapshotOrLive,
+    /// Before 9.6, where reading a setting that was never set fails and no
+    /// statement can test for one: the snapshot, which the connection's own
+    /// `post_create` hook stored.
+    Snapshot,
+    /// Before 9.6 where the backend may not be the one whose hook stored the
+    /// snapshot (behind a transaction pooler, which hands each transaction to
+    /// any backend): the live path, as 9.6 falls back to on such a backend.
+    Live,
+}
+
+impl BaseSearchPath {
+    /// `snapshot_stored` says whether every statement of the call reaches the
+    /// backend whose hook stored the snapshot.
+    pub(crate) fn new(server_version: i32, snapshot_stored: bool) -> Self {
+        if server_version >= MISSING_OK_CURRENT_SETTING_VERSION {
+            Self::SnapshotOrLive
+        } else if snapshot_stored {
+            Self::Snapshot
+        } else {
+            Self::Live
+        }
+    }
+}
+
+/// The [`BaseSearchPath`] for a call on `pg_client`, a connection the caller
+/// already holds.
+pub(crate) async fn base_search_path(
+    conn_params: &ConnectionParams,
+    pg_client: &PgClient,
+) -> Result<BaseSearchPath, String> {
+    let server_version = client::server_version_num_on(conn_params, pg_client).await?;
+    Ok(BaseSearchPath::new(
+        server_version,
+        !conn_params.is_transaction_pooler(),
+    ))
+}
+
+/// Reads the base `search_path` snapshot (`$1` names its GUC) and the live
+/// one. [`BaseSearchPath::Live`] leaves `$1` unread and the snapshot NULL.
+fn read_search_path_sql(base: BaseSearchPath) -> &'static str {
+    match base {
+        BaseSearchPath::SnapshotOrLive => {
+            "SELECT current_setting($1, true), current_setting('search_path')"
+        }
+        BaseSearchPath::Snapshot => "SELECT current_setting($1), current_setting('search_path')",
+        BaseSearchPath::Live => "SELECT NULL::text, current_setting('search_path')",
+    }
 }
 
 /// Build a `SET [LOCAL] search_path TO` statement that prepends `schema` onto
@@ -1227,14 +1307,18 @@ fn build_search_path_sql(schema: &str, current: &str, local: bool) -> String {
 /// `current_setting('search_path')` is used — degrading to the pre-fix
 /// behavior rather than erroring, so an older pool isn't broken by the new
 /// code.
-async fn apply_search_path(pg_client: &PgClient, schema: &str) -> Result<(), String> {
+async fn apply_search_path(
+    pg_client: &PgClient,
+    schema: &str,
+    base: BaseSearchPath,
+) -> Result<(), String> {
     // One statement, so the path costs one round trip and can go out with the
     // statement it is for (see `with_search_path`). The unnamed-statement
     // protocol keeps it pooler-safe under transaction-mode poolers
     // (PgBouncer) — see `client`'s module note (tabularis#1097).
     pg_client
         .execute_typed(
-            PREPEND_SEARCH_PATH_SQL,
+            prepend_search_path_sql(base),
             &[
                 (&schema as &(dyn ToSql + Sync), Type::TEXT),
                 (
@@ -1264,10 +1348,32 @@ const PREPEND_SEARCH_PATH_SQL: &str = "SELECT set_config('search_path', \
      ELSE quote_ident($1) || ', ' || base.path END, false) \
      FROM (SELECT COALESCE(current_setting($2, true), current_setting('search_path')) AS path) base";
 
+/// [`PREPEND_SEARCH_PATH_SQL`] for [`BaseSearchPath::Snapshot`].
+const PREPEND_SEARCH_PATH_SQL_PRE_96: &str = "SELECT set_config('search_path', \
+     CASE WHEN btrim(base.path) = '' THEN quote_ident($1) \
+     ELSE quote_ident($1) || ', ' || base.path END, false) \
+     FROM (SELECT current_setting($2) AS path) base";
+
+/// [`PREPEND_SEARCH_PATH_SQL`] for [`BaseSearchPath::Live`], leaving `$2`
+/// unread.
+const PREPEND_SEARCH_PATH_SQL_LIVE: &str = "SELECT set_config('search_path', \
+     CASE WHEN btrim(base.path) = '' THEN quote_ident($1) \
+     ELSE quote_ident($1) || ', ' || base.path END, false) \
+     FROM (SELECT current_setting('search_path') AS path) base";
+
+fn prepend_search_path_sql(base: BaseSearchPath) -> &'static str {
+    match base {
+        BaseSearchPath::SnapshotOrLive => PREPEND_SEARCH_PATH_SQL,
+        BaseSearchPath::Snapshot => PREPEND_SEARCH_PATH_SQL_PRE_96,
+        BaseSearchPath::Live => PREPEND_SEARCH_PATH_SQL_LIVE,
+    }
+}
+
 /// Sets `schema` first on the `search_path` and runs `run`, in one round
 /// trip: tokio-postgres sends a request when its future is first polled, the
 /// first poll reaches both in this order, and the server takes them one after
-/// the other.
+/// the other. `base` is resolved by the caller beforehand: reading the server
+/// version here would send that query first and let `run` overtake the path.
 ///
 /// `run` is not held back when the path fails to apply, so only a statement
 /// that `travels_with_search_path` may come here: the failure is reported and
@@ -1275,9 +1381,10 @@ const PREPEND_SEARCH_PATH_SQL: &str = "SELECT set_config('search_path', \
 async fn with_search_path<T>(
     pg_client: &PgClient,
     schema: &str,
+    base: BaseSearchPath,
     run: impl std::future::Future<Output = T>,
 ) -> Result<T, String> {
-    let (applied, outcome) = tokio::join!(apply_search_path(pg_client, schema), run);
+    let (applied, outcome) = tokio::join!(apply_search_path(pg_client, schema, base), run);
     applied?;
     Ok(outcome)
 }

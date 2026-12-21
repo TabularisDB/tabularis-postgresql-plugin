@@ -52,6 +52,11 @@ use crate::models::ConnectionParams;
 
 static POOLS: LazyLock<Mutex<HashMap<String, Pool>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// `server_version_num` per pool key, read once so a query that depends on the
+/// server version costs no extra round trip after the first (#248).
+static SERVER_VERSIONS: LazyLock<Mutex<HashMap<String, i32>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// Format a `tokio_postgres::Error` the way the built-in driver does: for a
 /// server-side `DbError` (syntax errors, constraint violations, etc.) surface
 /// the real severity/message instead of the generic `Kind::Db` "db error"
@@ -163,6 +168,52 @@ pub async fn test_connection(params: &ConnectionParams) -> Result<(), String> {
         .await
         .map_err(|e| format_pg_error(&e))?;
     Ok(())
+}
+
+/// The server's `server_version_num` (e.g. `90525`, `160004`), for catalog
+/// queries that differ between server versions (#248). Read on a pooled
+/// connection the first time and cached per pool key after that.
+pub(crate) async fn server_version_num(params: &ConnectionParams) -> Result<i32, String> {
+    if let Some(version) = cached_server_version(&connection_key(params)) {
+        return Ok(version);
+    }
+    let client = get_pool_client(params).await?;
+    server_version_num_on(params, &client).await
+}
+
+/// Same as [`server_version_num`], but reads on `client`, a connection the
+/// caller already holds. Taking a second one from the pool could wait forever
+/// on a pool of one, and the one-shot paths hold a client from no pool at all.
+pub(crate) async fn server_version_num_on(
+    params: &ConnectionParams,
+    client: &tokio_postgres::Client,
+) -> Result<i32, String> {
+    let key = connection_key(params);
+    if let Some(version) = cached_server_version(&key) {
+        return Ok(version);
+    }
+    let version: i32 = client
+        .query_typed_one("SELECT current_setting('server_version_num')::int4", &[])
+        .await
+        .map_err(|e| format_pg_error(&e))?
+        .try_get(0)
+        .map_err(|e| format_pg_error(&e))?;
+    if let Ok(mut versions) = SERVER_VERSIONS.lock() {
+        versions.insert(key, version);
+    }
+    Ok(version)
+}
+
+fn cached_server_version(key: &str) -> Option<i32> {
+    SERVER_VERSIONS.lock().ok()?.get(key).copied()
+}
+
+/// Drop `key`'s cached version along with its pool, so a rebuilt pool reads
+/// the version again (a server restarted on an upgrade, say).
+fn forget_server_version(key: &str) {
+    if let Ok(mut versions) = SERVER_VERSIONS.lock() {
+        versions.remove(key);
+    }
 }
 
 /// Run a query and extract a single text column from each row.
@@ -668,6 +719,7 @@ pub(crate) async fn get_pool_client(
             if let Ok(mut pools) = POOLS.lock() {
                 pools.remove(&key);
             }
+            forget_server_version(&key);
             Err(format!("Connection failed: {}", format_pool_error(&e)))
         }
     }
@@ -714,6 +766,11 @@ pub fn cleanup_idle_pools() {
             let status = pool.status();
             status.size > status.available
         });
+        // A server upgraded in place reports its new version once its pool
+        // has gone idle.
+        if let Ok(mut versions) = SERVER_VERSIONS.lock() {
+            versions.retain(|key, _| pools.contains_key(key));
+        }
     }
 }
 
@@ -1603,5 +1660,6 @@ pub(crate) fn close_database_pool(params: &ConnectionParams) -> Result<(), Strin
     if let Some(pool) = pools.remove(&key) {
         pool.close();
     }
+    forget_server_version(&key);
     Ok(())
 }

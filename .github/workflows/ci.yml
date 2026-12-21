@@ -183,3 +183,45 @@ jobs:
           cargo test --locked --lib client_live_tests -- --ignored --test-threads=1
           --skip unix_socket_dials_socket_not_tcp --skip prefer_unset_negotiates_tls_not_plaintext
           --skip client_live_tests::podman::
+
+  # #248: catalog queries and functions differ by server version, and the
+  # live suites above only meet PostgreSQL 16. Each image is the oldest
+  # release of a catalog change the plugin branches on.
+  old-servers:
+    name: Older PostgreSQL ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["9.5", "9.6", "10", "11", "12"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.version }}
+        ports:
+          - 54320:5432
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: testdb
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build
+
+      - name: Call the version-dependent methods
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: 54320
+          PGUSER: postgres
+          PGPASSWORD: password
+          PGDATABASE: testdb
+        run: scripts/smoke-test-old-servers.sh target/debug/postgresql-plugin
