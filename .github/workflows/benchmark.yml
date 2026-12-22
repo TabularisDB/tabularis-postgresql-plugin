@@ -27,9 +27,10 @@ permissions:
   contents: read
 
 jobs:
-  # Decides once whether this run benchmarks, so an ordinary PR shows one
-  # skipped check with a readable name. A skipped matrix job is listed
-  # before its matrix expands, under its raw `${{ matrix.os }}` name.
+  # Decides once whether this run benchmarks. A job that never starts is
+  # listed before its matrix expands, so the matrix job below takes its name
+  # from `matrix.os` without an expression: GitHub appends the matrix values
+  # itself, and a skipped run shows plain "benchmark".
   release-pr:
     name: Release PR or manual run
     # On a PR, only a release PR: branch `chore/release-*` or `release/*`,
@@ -47,7 +48,6 @@ jobs:
         run: echo "Benchmarking $EVENT on $REF"
 
   benchmark:
-    name: ${{ matrix.os }}
     needs: release-pr
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
