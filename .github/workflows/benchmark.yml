@@ -49,18 +49,14 @@ jobs:
 
   benchmark:
     needs: release-pr
-    runs-on: ${{ matrix.runner }}
+    # Only `os` in the matrix, so GitHub names the jobs "benchmark (linux-x64)"
+    # and "benchmark (win-x64)"; the runner and the .exe suffix follow from it.
+    runs-on: ${{ matrix.os == 'win-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: linux-x64
-            runner: ubuntu-latest
-            exe: ""
-          - os: win-x64
-            runner: windows-latest
-            exe: ".exe"
+        os: [linux-x64, win-x64]
     defaults:
       run:
         shell: bash
@@ -140,7 +136,7 @@ jobs:
       - name: Run the benchmark
         env:
           WS: ${{ github.workspace }}
-          EXE: ${{ matrix.exe }}
+          EXE: ${{ matrix.os == 'win-x64' && '.exe' || '' }}
           OS_LABEL: ${{ matrix.os }}
         run: |
           mkdir -p reports
