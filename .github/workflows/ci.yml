@@ -126,7 +126,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      # Normally under 30s. Without a limit a stalled package mirror hangs the
+      # job until GitHub's 6-hour default; failing fast makes a rerun cheap.
       - name: Install qemu-user
+        timeout-minutes: 5
         run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user
 
       # A release build, the same command release.yml uses, so this checks
