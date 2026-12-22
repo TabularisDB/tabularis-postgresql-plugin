@@ -9,6 +9,7 @@ use tokio_postgres::SimpleQueryMessage;
 
 use crate::cancel;
 use crate::client;
+use crate::column_origins::{self, ColumnOrigin};
 use crate::handlers::query::{
     apply_search_path_local, base_search_path, exec_query_on_client, exec_query_pooled_txn,
     leading_keywords, returns_result_set, transaction_effect, BaseSearchPath, OpenTransaction,
@@ -108,7 +109,26 @@ pub(crate) async fn exec_on_shared_pool_with(
     // failed statement leaves it aborted and ROLLBACK is the one command the
     // server still accepts.
     let check_session = !req.params.is_transaction_pooler();
-    match end_protected(pg_client, end_sql, &baseline, check_session).await {
+    let ended = end_protected(pg_client, end_sql, &baseline, check_session).await;
+
+    // The columns are named once the transaction is over, so a lookup that
+    // stalls cannot hold up the `ROLLBACK`.
+    let mut timed_out = false;
+    let outcome = match outcome {
+        Ok((mut result, origins)) if ended.is_ok() => {
+            let keys = column_origins::lookup_keys(&origins);
+            match column_origins::lookup(pg_client, &keys).await {
+                Some(names) => column_origins::insert_column_sources(&mut result, &origins, &names),
+                None => timed_out = true,
+            }
+            Ok(result)
+        }
+        other => other.map(|(result, _)| result),
+    };
+
+    match ended {
+        // Dropping `in_flight` cancels the lookup and closes the connection.
+        Ok(_) if timed_out => {}
         Ok(true) => in_flight.release(cancel_guard),
         Ok(false) => log::warn!(
             "PostgreSQL: a read-only query left session state that ROLLBACK does not undo (a prepared statement or an advisory lock), closing the connection"
@@ -128,7 +148,7 @@ async fn run_protected(
     pg_client: &PgClient,
     req: &ReadOnlyRequest,
     base: BaseSearchPath,
-) -> Result<Value, String> {
+) -> Result<(Value, Vec<ColumnOrigin>), String> {
     if let Some(schema) = req.schema.as_deref() {
         apply_search_path_local(pg_client, schema, base).await?;
     }
@@ -142,7 +162,7 @@ async fn run_protected(
         OpenTransaction::EndedByCaller,
     )
     .await;
-    outcome.result
+    outcome.into_result()
 }
 
 /// A pooled connection that is detached and closed, not returned to the pool,
@@ -151,14 +171,14 @@ async fn run_protected(
 /// server to cancel the statement still running on it and closes the
 /// connection, so the next borrower can never inherit a read-only or
 /// half-finished session, and an abandoned statement does not keep running.
-struct Discard(Option<PgClient>, ConnectionParams);
+pub(crate) struct Discard(Option<PgClient>, ConnectionParams);
 
 impl Discard {
-    fn new(client: PgClient, params: ConnectionParams) -> Self {
+    pub(crate) fn new(client: PgClient, params: ConnectionParams) -> Self {
         Self(Some(client), params)
     }
 
-    fn client(&self) -> &PgClient {
+    pub(crate) fn client(&self) -> &PgClient {
         self.0
             .as_ref()
             .expect("the connection is held until release")
@@ -168,7 +188,7 @@ impl Discard {
     /// drops it first, so a late `cancel` for this request finds nothing
     /// registered and cannot reach the statement of whoever borrows the
     /// connection next. The order cannot be reversed by a caller.
-    fn release(&mut self, cancel_guard: cancel::CancelGuard) {
+    pub(crate) fn release(&mut self, cancel_guard: cancel::CancelGuard) {
         drop(cancel_guard);
         self.0 = None;
     }
@@ -177,20 +197,27 @@ impl Discard {
 impl Drop for Discard {
     fn drop(&mut self) {
         let Some(client) = self.0.take() else { return };
+        let (token, params) = (client.cancel_token(), self.1.clone());
+        // `take` removes it from the pool for good; dropping the raw client
+        // closes the socket.
+        let client = PgClient::take(client);
         // Closing the socket alone does not stop a running statement: the
         // server only notices the client is gone when it next writes to it.
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                let (token, params) = (client.cancel_token(), self.1.clone());
                 // The cancel opens a connection of its own, which would
                 // otherwise wait for the OS to give up on an unreachable server.
-                runtime.spawn(bounded(CANCEL_TIMEOUT, cancel::run_cancel(token, params)));
+                runtime.spawn(bounded(CANCEL_TIMEOUT, async move {
+                    cancel::run_cancel(token, params).await;
+                    // PgBouncer drops a cancel whose client is gone, and sending
+                    // one does not wait for it to arrive. So close the connection
+                    // only after the statement ended: an empty query is answered
+                    // behind it.
+                    let _ = client.batch_execute("").await;
+                }));
             }
             Err(_) => log::warn!("PostgreSQL: no runtime to send a cancel request from"),
         }
-        // `take` removes it from the pool for good; dropping the raw client
-        // then closes the socket.
-        drop(PgClient::take(client));
     }
 }
 
