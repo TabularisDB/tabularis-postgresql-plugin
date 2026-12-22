@@ -48,6 +48,7 @@ both drivers against the same live database and compares every response.
 - [Supported Operations](#supported-operations)
   - [Whole-database operations](#whole-database-operations)
   - [SQL file import](#sql-file-import)
+  - [Result column sources](#result-column-sources)
   - [Protected read-only queries](#protected-read-only-queries)
   - [Manual commit](#manual-commit)
 - [Building from Source](#building-from-source)
@@ -258,6 +259,41 @@ and just before `COMMIT`, and rolls everything back. Session settings a dump
 makes (`set_config(..., false)`, `SET ROLE`) are reset before `COMMIT`, so they
 cannot leak to other clients behind a transaction pooler. The import holds one
 of the plugin's four general workers for its whole run.
+
+### Result column sources
+
+A read result carries `column_sources`, an array aligned with `columns` that
+names where each column comes from, so the host can tell which columns of a
+join it may edit. A column that is a plain reference to a table column is
+`{ "schema", "table", "column" }` (`column` is the original name, not the
+label). A computed column is `null`. PostgreSQL does not report the alias a table
+has in the query, so there is no `table_alias`.
+
+```json
+"columns": ["order_id", "name", "bumped"],
+"column_sources": [
+  { "schema": "public", "table": "orders", "column": "id" },
+  { "schema": "public", "table": "customers", "column": "name" },
+  null
+]
+```
+
+The origins come from the table OID and attribute number in PostgreSQL's row
+description, resolved with one catalog query per call after the statements have
+run. Behind a transaction pooler that is after the plugin's own `COMMIT`, so a
+lookup never fails a query or undoes what it did. The field is left out:
+
+- when no column resolves, or an empty result comes without `columns` (as it can
+  behind a transaction pooler)
+- when the lookup fails or takes more than five seconds (it is then cancelled
+  and its connection closed)
+- for a statement the plugin can't tell is read-only. That includes a read with
+  `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `INTO` as a word anywhere in its
+  text, such as `WHERE status = 'delete'`
+- inside a transaction the caller opened, and for every result of a call that
+  leaves one open
+
+A column of a view reports the view itself as its table.
 
 ### Protected read-only queries
 
