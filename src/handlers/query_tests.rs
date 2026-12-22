@@ -1001,3 +1001,35 @@ fn tab_session_reads_the_manual_commit_flag() {
     );
     assert_eq!(TabSession::from_params(&serde_json::json!({})), None);
 }
+
+/// `result_set` moves the rows in instead of copying them through `json!`
+/// (#252), and must still produce the same bytes as the `json!` form it
+/// replaced, for every shape of `rows` and `pagination`.
+#[test]
+fn result_set_serializes_like_the_json_macro_it_replaced() {
+    use serde_json::json;
+    let rows = vec![
+        json!([1, null, "x\"y\\z é", 1.5, -9_007_199_254_740_993_i64]),
+        json!([2, {"a": [1, {"b": null}]}, "", 0.0, 0]),
+    ];
+    let pagination = json!({ "page": 2, "page_size": 3, "total_rows": null, "has_more": true });
+    for (rows, truncated, pagination) in [
+        (rows.clone(), false, None),
+        (rows, true, Some(pagination)),
+        (Vec::new(), false, None),
+    ] {
+        let columns = vec!["a".to_string(), "b".to_string()];
+        let expected = json!({
+            "columns": columns,
+            "rows": rows,
+            "affected_rows": 0,
+            "truncated": truncated,
+            "pagination": pagination,
+        });
+        assert_eq!(
+            serde_json::to_string(&super::result_set(columns, rows, truncated, pagination))
+                .unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+    }
+}

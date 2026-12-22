@@ -365,3 +365,28 @@ async fn user_management_rpc_methods_are_dispatched() {
         .unwrap()
         .contains("empty"));
 }
+
+/// `ok_response` moves its values into the reply instead of copying them
+/// through `json!` (#252), and must still serialize to the same bytes,
+/// keys in the same order, as the `json!` form it replaced.
+#[test]
+fn ok_response_serializes_like_the_json_macro_it_replaced() {
+    let result = serde_json::json!({
+        "columns": ["id", "note"],
+        "rows": [[1, null], [2, "x\"y é"], [3, {"a": [1.5, null]}]],
+        "affected_rows": 0,
+        "truncated": false,
+        "pagination": null,
+    });
+    for id in [
+        serde_json::json!(7),
+        serde_json::json!("s-1"),
+        serde_json::Value::Null,
+    ] {
+        let expected = serde_json::json!({ "jsonrpc": "2.0", "result": result, "id": id });
+        assert_eq!(
+            serde_json::to_string(&super::ok_response(id, result.clone())).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+    }
+}

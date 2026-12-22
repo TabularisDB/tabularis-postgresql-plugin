@@ -250,11 +250,21 @@ pub fn peek_session_id(line: &str) -> Option<String> {
 }
 
 pub fn ok_response(id: Value, result: Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "result": result,
-        "id": id,
-    })
+    object([("jsonrpc", json!("2.0")), ("result", result), ("id", id)])
+}
+
+/// A JSON object that takes ownership of `entries`' values. Use it instead
+/// of `json!` to wrap a `Value` that is already built: `json!` serializes
+/// every embedded expression again from a reference (`to_value(&v)`), a deep
+/// copy of the whole tree, which for a 100k-row result costs hundreds of
+/// megabytes (#252). Keys serialize in the same order either way.
+pub fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
+    Value::Object(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    )
 }
 
 pub fn error_response(id: Value, code: i64, message: &str) -> Value {
