@@ -27,8 +27,11 @@ permissions:
   contents: read
 
 jobs:
-  benchmark:
-    name: Benchmark (${{ matrix.os }})
+  # Decides once whether this run benchmarks, so an ordinary PR shows one
+  # skipped check with a readable name. A skipped matrix job is listed
+  # before its matrix expands, under its raw `${{ matrix.os }}` name.
+  release-pr:
+    name: Release PR or manual run
     # On a PR, only a release PR: branch `chore/release-*` or `release/*`,
     # or a `chore: release` title (both branch styles have been used).
     if: >-
@@ -36,6 +39,16 @@ jobs:
       || startsWith(github.head_ref, 'chore/release')
       || startsWith(github.head_ref, 'release/')
       || startsWith(github.event.pull_request.title, 'chore: release')
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.head_ref || github.ref_name }}
+        run: echo "Benchmarking $EVENT on $REF"
+
+  benchmark:
+    name: ${{ matrix.os }}
+    needs: release-pr
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
