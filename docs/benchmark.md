@@ -129,8 +129,8 @@ and keep the machine on mains power with the same power plan for both runs.
 ### On GitHub runners
 
 The **Benchmark** workflow (`.github/workflows/benchmark.yml`) does the same
-comparison on GitHub-hosted x86-64 Linux and Windows, without a local
-machine. It runs in two cases:
+comparison on GitHub-hosted runners, without a local machine: Linux
+(x86-64), Windows (x86-64) and macOS (arm64). It runs in two cases:
 
 - **On demand,** from the Actions tab or with:
 
@@ -140,21 +140,25 @@ machine. It runs in two cases:
 
   This compares `before` against `after`, which defaults to the branch the
   workflow runs from. If `before` is left empty, it uses the latest release
-  tag.
+  tag. The `linux`, `windows` and `macos` checkboxes pick the OSes (all on by
+  default), for example `-f windows=false -f macos=false` for Linux only.
 - **On every release PR:** a branch named `chore/release-*` or `release/*`,
-  or a title starting `chore: release`. That compares the PR with the latest
-  release tag, so each release has a record of how it moved against the one
-  before it.
+  or a title starting `chore: release`. That runs on all three OSes and
+  compares the PR with the latest release tag, so each release has a record
+  of how it moved against the one before it.
 
 Details:
 
 - **How it compares:** both revisions run on the same runner, interleaved
   before, after, before, after, measured by the `after` revision's harness.
-- **Servers:** Linux uses the `postgres:16` image the live CI job uses.
-  Windows uses the PostgreSQL the runner image ships, so its server version
-  differs; each report header records it.
-- **Results:** in the run's summary and as `benchmark-linux-x64` and
-  `benchmark-win-x64` artifacts. The check reports; it doesn't fail on a
+- **Servers:** each report header records the server version.
+  - **Linux:** the `postgres:16` image the live CI job uses.
+  - **Windows:** the PostgreSQL the runner image ships (currently 17), since
+    Windows runners can't run Linux containers.
+  - **macOS:** PostgreSQL 16 from Homebrew, since macOS runners have neither
+    Docker nor PostgreSQL.
+- **Results:** in the run's summary and as `benchmark-<os>` artifacts
+  (`linux-x64`, `win-x64`, `macos-arm64`). The check reports; it doesn't fail on a
   slower or bigger result, only when a sample errors or returns wrong rows.
 
 Shared runners vary from run to run, so treat latency as rough. Peak memory
