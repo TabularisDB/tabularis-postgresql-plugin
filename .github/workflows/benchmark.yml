@@ -1,0 +1,123 @@
+# Runs the opt-in plugin benchmark (tests/bench.rs, docs/benchmark.md) on
+# GitHub-hosted x86-64 Linux and Windows, comparing two revisions on the same
+# runner. Started by hand only: shared runners are noisy for latency, so
+# this is for before/after numbers on a change, not for CI gating.
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      before:
+        description: Revision to measure first (branch, tag or SHA)
+        default: main
+        required: true
+      after:
+        description: Revision to compare against it (defaults to the branch this is run from)
+        default: ""
+        required: false
+      samples:
+        description: Samples per mode in each of the two interleaved runs
+        type: number
+        default: 9
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux-x64
+            runner: ubuntu-latest
+            exe: ""
+          - os: win-x64
+            runner: windows-latest
+            exe: ".exe"
+    defaults:
+      run:
+        shell: bash
+    env:
+      PGHOST: 127.0.0.1
+      PGUSER: postgres
+      PGDATABASE: testdb
+      BENCH_SAMPLES: ${{ inputs.samples }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.before }}
+          path: before
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.after || github.ref }}
+          path: after
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Linux: the same postgres:16 image the live CI job uses. Windows
+      # runners can't run Linux service containers, so use the PostgreSQL the
+      # image ships (stopped and disabled by default, password `root`). The
+      # report header records which server version each run measured.
+      - name: Start PostgreSQL (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          docker run -d --name bench-pg -p 54320:5432 \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=password \
+            -e POSTGRES_DB=testdb postgres:16
+          for _ in $(seq 1 30); do
+            docker exec bench-pg pg_isready -U postgres && break
+            sleep 2
+          done
+          echo "PGPORT=54320" >> "$GITHUB_ENV"
+          echo "PGPASSWORD=password" >> "$GITHUB_ENV"
+
+      - name: Start PostgreSQL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-Service postgresql-x64-17 -StartupType Manual
+          Start-Service postgresql-x64-17
+          $env:PGPASSWORD = "root"
+          & "$env:PGBIN\createdb.exe" -h 127.0.0.1 -U postgres testdb
+          "PGPORT=5432" >> $env:GITHUB_ENV
+          "PGPASSWORD=root" >> $env:GITHUB_ENV
+
+      - name: Build both revisions
+        run: |
+          cargo build --release --locked --manifest-path before/Cargo.toml
+          cargo build --release --locked --manifest-path after/Cargo.toml
+
+      # The harness is the "after" revision's tests/bench.rs, so both binaries
+      # are measured by the same code. Interleaved (before, after, before,
+      # after) so a slow stretch on the runner hits both sides.
+      - name: Run the benchmark
+        env:
+          WS: ${{ github.workspace }}
+          EXE: ${{ matrix.exe }}
+          OS_LABEL: ${{ matrix.os }}
+        run: |
+          mkdir -p reports
+          n=0
+          for side in before after before after; do
+            n=$((n + 1))
+            POSTGRES_PLUGIN_BIN="$WS/$side/target/release/postgresql-plugin$EXE" \
+              BENCH_REPORT="$WS/reports/$OS_LABEL-$n-$side.md" \
+              cargo test --release --locked --manifest-path after/Cargo.toml \
+                --test bench -- --ignored --nocapture
+          done
+          for f in reports/*.md; do
+            { echo "### $(basename "$f" .md)"; echo; sed 1d "$f"; echo; } >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: benchmark-${{ matrix.os }}
+          path: reports/
+          if-no-files-found: ignore

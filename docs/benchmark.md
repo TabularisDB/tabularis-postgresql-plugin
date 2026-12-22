@@ -120,6 +120,29 @@ Peak RSS there is the peak working set, which matches what Task Manager and
 the SQLly benchmark report. Close Tabularis and other heavy processes first,
 and keep the machine on mains power with the same power plan for both runs.
 
+### On GitHub runners
+
+The **Benchmark** workflow (`.github/workflows/benchmark.yml`) does the same
+comparison on GitHub-hosted x86-64 Linux and Windows, without a local
+machine. Start it from the Actions tab or with:
+
+```bash
+gh workflow run benchmark.yml --ref my-branch -f before=main
+```
+
+- **What it compares:** `before` (default `main`) against `after`, which
+  defaults to the branch the workflow runs from. Both run on the same
+  runner, interleaved before, after, before, after, measured by the `after`
+  revision's harness.
+- **Servers:** Linux uses the `postgres:16` image the live CI job uses.
+  Windows uses the PostgreSQL the runner image ships, so its server version
+  differs; each report header records it.
+- **Results:** in the run's summary and as `benchmark-linux-x64` and
+  `benchmark-win-x64` artifacts.
+
+Shared runners vary from run to run, so treat latency as rough. Peak memory
+is much steadier, and is what the workflow is mainly for.
+
 ## Baseline
 
 Plugin source at `0b4d7e2` (1.0.0-rc.17), Apple M5 Pro (macOS, aarch64, 15
