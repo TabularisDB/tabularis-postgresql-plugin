@@ -37,9 +37,9 @@ sha2 = "0.11"
 [patch.crates-io]
 tokio-postgres = { path = "vendor/tokio-postgres" }
 
-# Peak RSS of each plugin process in tests/bench.rs: wait4 on Unix,
-# GetProcessMemoryInfo on Windows.
-[target.'cfg(unix)'.dev-dependencies]
+# Peak RSS of each plugin process in tests/bench.rs: wait4 on macOS,
+# GetProcessMemoryInfo on Windows (Linux reads /proc, no crate needed).
+[target.'cfg(target_os = "macos")'.dev-dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dev-dependencies]

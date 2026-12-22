@@ -185,7 +185,10 @@ impl Drop for Plugin {
 
 /// `ru_maxrss` from `wait4` covers only this child, unlike
 /// `RUSAGE_CHILDREN`, which keeps the maximum of every child reaped so far.
-#[cfg(unix)]
+/// macOS only: on Linux a child's `ru_maxrss` starts at its parent's RSS at
+/// `fork` (see `getrusage(2)`), so it would report this harness, not the
+/// plugin.
+#[cfg(target_os = "macos")]
 fn kill_and_peak_rss(mut child: Child) -> Option<u64> {
     let _ = child.kill();
     let pid = child.id() as libc::pid_t;
@@ -195,13 +198,33 @@ fn kill_and_peak_rss(mut child: Child) -> Option<u64> {
     if unsafe { libc::wait4(pid, &mut status, 0, &mut usage) } != pid {
         return None;
     }
-    let maxrss = usage.ru_maxrss as u64;
-    // Bytes on macOS, kilobytes on Linux.
-    Some(if cfg!(target_os = "macos") {
-        maxrss
-    } else {
-        maxrss * 1024
-    })
+    // Bytes on macOS.
+    Some(usage.ru_maxrss as u64)
+}
+
+/// `VmHWM` from `/proc/<pid>/status`, the plugin's own resident high-water
+/// mark. Read before the kill, once the response is in, so it covers the
+/// request and is gone with the process.
+#[cfg(target_os = "linux")]
+fn kill_and_peak_rss(mut child: Child) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).ok();
+    let _ = child.kill();
+    let _ = child.wait();
+    let kib = status?
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))?
+        .trim()
+        .trim_end_matches(" kB")
+        .parse::<u64>()
+        .ok()?;
+    Some(kib * 1024)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn kill_and_peak_rss(mut child: Child) -> Option<u64> {
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 /// `PeakWorkingSetSize`, read before the kill (a killed process's counters
