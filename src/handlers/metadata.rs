@@ -171,7 +171,9 @@ async fn fetch_table_columns(
     table: &str,
     schema: &str,
 ) -> Result<Vec<Value>, String> {
-    let query = r#"
+    let is_generated = is_generated_sql(client::server_version_num(conn_params).await?);
+    let query = format!(
+        r#"
         SELECT
             c.column_name::text,
             CASE
@@ -192,7 +194,7 @@ async fn fetch_table_columns(
             c.numeric_scale,
             c.datetime_precision,
             d.description::text AS comment,
-            a.attgenerated <> '' OR a.attidentity = 'a' AS is_generated,
+            {is_generated} AS is_generated,
             format_type(a.atttypid, a.atttypmod) AS full_type,
             (SELECT string_agg('''' || replace(e.enumlabel, '''', '''''') || '''', ',' ORDER BY e.enumsortorder)
              FROM pg_enum e
@@ -225,9 +227,10 @@ async fn fetch_table_columns(
             AND d.objsubid = a.attnum
         WHERE c.table_schema = $1 AND c.table_name = $2
         ORDER BY c.ordinal_position
-    "#;
+    "#
+    );
 
-    let rows = client::query_rows(conn_params, query, &[&schema, &table]).await?;
+    let rows = client::query_rows(conn_params, &query, &[&schema, &table]).await?;
     Ok(rows.iter().map(row_to_table_column).collect())
 }
 
@@ -241,7 +244,9 @@ async fn fetch_materialized_view_columns(
     table: &str,
     schema: &str,
 ) -> Result<Vec<Value>, String> {
-    let query = r#"
+    let is_generated = is_generated_sql(client::server_version_num(conn_params).await?);
+    let query = format!(
+        r#"
         SELECT
             a.attname::text AS column_name,
             format_type(a.atttypid, a.atttypmod) AS data_type,
@@ -266,7 +271,7 @@ async fn fetch_materialized_view_columns(
             NULL::integer AS numeric_scale,
             NULL::integer AS datetime_precision,
             d.description::text AS comment,
-            a.attgenerated <> '' OR a.attidentity = 'a' AS is_generated,
+            {is_generated} AS is_generated,
             format_type(a.atttypid, a.atttypmod) AS full_type,
             NULL::text AS enum_values,
             false AS is_pk
@@ -281,9 +286,10 @@ async fn fetch_materialized_view_columns(
         WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'm'
           AND a.attnum > 0 AND NOT a.attisdropped
         ORDER BY a.attnum
-    "#;
+    "#
+    );
 
-    let rows = client::query_rows(conn_params, query, &[&schema, &table]).await?;
+    let rows = client::query_rows(conn_params, &query, &[&schema, &table]).await?;
     Ok(rows.iter().map(row_to_table_column).collect())
 }
 
@@ -536,7 +542,13 @@ pub async fn get_foreign_keys(id: Value, params: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("public");
 
-    let query = r#"
+    let server_version = match client::server_version_num(&conn_params).await {
+        Ok(version) => version,
+        Err(e) => return error_response(id, -32603, &e),
+    };
+    let top_level = top_level_fk_sql(server_version);
+    let query = format!(
+        r#"
         SELECT
             con.conname::text AS constraint_name,
             src_att.attname::text AS column_name,
@@ -573,13 +585,14 @@ pub async fn get_foreign_keys(id: Value, params: &Value) -> Value {
             AND ref_att.attnum = cols.ref_attnum
             AND NOT ref_att.attisdropped
         WHERE con.contype = 'f'
-          AND con.conparentid = 0
+          {top_level}
           AND src_nsp.nspname = $1
           AND src_cl.relname = $2
         ORDER BY con.conname, cols.key_seq
-    "#;
+    "#
+    );
 
-    match client::query_rows(&conn_params, query, &[&schema, &table]).await {
+    match client::query_rows(&conn_params, &query, &[&schema, &table]).await {
         Ok(rows) => {
             let fks: Vec<Value> = rows.iter().map(row_to_foreign_key).collect();
             ok_response(id, json!(fks))
@@ -772,7 +785,13 @@ pub async fn get_view_columns(id: Value, params: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("public");
 
-    let query = r#"
+    let server_version = match client::server_version_num(&conn_params).await {
+        Ok(version) => version,
+        Err(e) => return error_response(id, -32603, &e),
+    };
+    let is_generated = is_generated_sql(server_version);
+    let query = format!(
+        r#"
         SELECT
             c.column_name::text,
             CASE
@@ -797,7 +816,7 @@ pub async fn get_view_columns(id: Value, params: &Value) -> Value {
              JOIN pg_type t ON t.oid = e.enumtypid
              JOIN pg_namespace tn ON tn.oid = t.typnamespace
              WHERE t.typname = c.udt_name AND tn.nspname = c.udt_schema) AS enum_values,
-            COALESCE(a.attgenerated <> '' OR a.attidentity = 'a', false) AS is_generated,
+            COALESCE({is_generated}, false) AS is_generated,
             CASE WHEN a.atttypid IS NOT NULL THEN format_type(a.atttypid, a.atttypmod) END AS full_type,
             EXISTS (
                 SELECT 1
@@ -826,9 +845,10 @@ pub async fn get_view_columns(id: Value, params: &Value) -> Value {
         LEFT JOIN pg_type t ON t.oid = a.atttypid
         WHERE c.table_schema = $1 AND c.table_name = $2
         ORDER BY c.ordinal_position
-    "#;
+    "#
+    );
 
-    match client::query_rows(&conn_params, query, &[&schema, &view_name]).await {
+    match client::query_rows(&conn_params, &query, &[&schema, &view_name]).await {
         Ok(rows) => {
             let columns: Vec<Value> = rows.iter().map(row_to_table_column).collect();
             ok_response(id, json!(columns))
@@ -1032,17 +1052,8 @@ pub async fn get_routines(id: Value, params: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("public");
 
-    let server_version_num: i32 = match client::query_rows(
-        &conn_params,
-        "SELECT current_setting('server_version_num')::int4 AS v",
-        &[],
-    )
-    .await
-    {
-        Ok(rows) => rows
-            .first()
-            .and_then(|r| r.try_get::<_, i32>("v").ok())
-            .unwrap_or(0),
+    let server_version_num = match client::server_version_num(&conn_params).await {
+        Ok(version) => version,
         Err(e) => return error_response(id, -32603, &e),
     };
 
@@ -1099,6 +1110,31 @@ fn routine_query_for_version(server_version_num: i32) -> &'static str {
             AND NOT proiswindow
             ORDER BY proname
         "#
+    }
+}
+
+/// Whether column `a` (a `pg_attribute` row) is generated: a generated column
+/// or an `ALWAYS` identity. The catalog grew both over time (#248):
+/// `attidentity` in PostgreSQL 10 and `attgenerated` in 12, and a server
+/// rejects a column it lacks. Before 10 no column is generated.
+fn is_generated_sql(server_version_num: i32) -> &'static str {
+    if server_version_num >= 120_000 {
+        "a.attgenerated <> '' OR a.attidentity = 'a'"
+    } else if server_version_num >= 100_000 {
+        "a.attidentity = 'a'"
+    } else {
+        "false"
+    }
+}
+
+/// Keeps a foreign key `con` its partitioned table owns, leaving out the
+/// copies PostgreSQL 11+ records on each partition. Earlier servers have no
+/// `conparentid` and no foreign keys on partitioned tables (#248).
+fn top_level_fk_sql(server_version_num: i32) -> &'static str {
+    if server_version_num >= 110_000 {
+        "AND con.conparentid = 0"
+    } else {
+        ""
     }
 }
 
@@ -1407,7 +1443,9 @@ async fn fetch_all_columns(
     conn_params: &ConnectionParams,
     schema: &str,
 ) -> Result<serde_json::Map<String, Value>, String> {
-    let query = r#"
+    let is_generated = is_generated_sql(client::server_version_num(conn_params).await?);
+    let query = format!(
+        r#"
         SELECT
             c.table_name::text,
             c.column_name::text,
@@ -1429,7 +1467,7 @@ async fn fetch_all_columns(
             c.numeric_scale,
             c.datetime_precision,
             d.description::text AS comment,
-            a.attgenerated <> '' OR a.attidentity = 'a' AS is_generated,
+            {is_generated} AS is_generated,
             format_type(a.atttypid, a.atttypmod) AS full_type,
             (SELECT string_agg('''' || replace(e.enumlabel, '''', '''''') || '''', ',' ORDER BY e.enumsortorder)
              FROM pg_enum e
@@ -1462,9 +1500,10 @@ async fn fetch_all_columns(
             AND d.objsubid = a.attnum
         WHERE c.table_schema = $1
         ORDER BY c.table_name, c.ordinal_position
-    "#;
+    "#
+    );
 
-    let rows = client::query_rows(conn_params, query, &[&schema]).await?;
+    let rows = client::query_rows(conn_params, &query, &[&schema]).await?;
     Ok(group_rows_by_table(rows, row_to_table_column))
 }
 
@@ -1474,7 +1513,9 @@ async fn fetch_all_foreign_keys(
     conn_params: &ConnectionParams,
     schema: &str,
 ) -> Result<serde_json::Map<String, Value>, String> {
-    let query = r#"
+    let top_level = top_level_fk_sql(client::server_version_num(conn_params).await?);
+    let query = format!(
+        r#"
         SELECT
             src_cl.relname::text AS table_name,
             con.conname::text AS constraint_name,
@@ -1512,12 +1553,13 @@ async fn fetch_all_foreign_keys(
             AND ref_att.attnum = cols.ref_attnum
             AND NOT ref_att.attisdropped
         WHERE con.contype = 'f'
-          AND con.conparentid = 0
+          {top_level}
           AND src_nsp.nspname = $1
         ORDER BY src_cl.relname, con.conname, cols.key_seq
-    "#;
+    "#
+    );
 
-    let rows = client::query_rows(conn_params, query, &[&schema]).await?;
+    let rows = client::query_rows(conn_params, &query, &[&schema]).await?;
     Ok(group_rows_by_table(rows, row_to_foreign_key))
 }
 

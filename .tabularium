@@ -69,6 +69,7 @@
     "routines": true,
     "routine_management": true,
     "triggers": true,
+    "user_management": true,
     "file_based": false,
     "folder_based": false,
     "connection_string": true,

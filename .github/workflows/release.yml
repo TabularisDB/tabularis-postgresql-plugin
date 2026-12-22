@@ -110,6 +110,14 @@ jobs:
             exit 1
           }
 
+      # #244: the initialize check above never reaches the crypto code, so it
+      # passed binaries that crash on CPUs without AVX2.
+      - name: Smoke test TLS on a baseline CPU (linux-x64)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user
+          scripts/smoke-test-baseline-cpu.sh staging/postgresql-plugin
+
       - name: Smoke test binary (windows)
         if: runner.os == 'Windows'
         shell: pwsh

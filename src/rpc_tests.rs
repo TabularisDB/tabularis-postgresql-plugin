@@ -331,3 +331,62 @@ async fn execute_read_only_query_is_dispatched_and_validates_its_request() {
     assert!(error["message"].as_str().unwrap().contains("query"));
     assert_eq!(response["id"], 9);
 }
+
+#[test]
+fn the_manifest_declares_the_user_management_capability() {
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../.tabularium")).expect("manifest is JSON");
+    assert_eq!(
+        manifest["capabilities"]["user_management"],
+        serde_json::json!(true)
+    );
+}
+
+#[tokio::test]
+async fn user_management_rpc_methods_are_dispatched() {
+    let catalog_line =
+        r#"{"jsonrpc":"2.0","id":10,"method":"get_db_privilege_catalog","params":{}}"#;
+    let cat_resp = handle_line(catalog_line).await.expect("catalog response");
+    assert_eq!(cat_resp["id"], 10);
+    assert_eq!(cat_resp["result"]["supports_host"], false);
+    assert!(cat_resp["result"]["schema"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
+
+    let bad_create = r#"{"jsonrpc":"2.0","id":11,"method":"create_db_user","params":{"params":{"host":"h","database":"d","username":"u"},"user":"","password":"p"}}"#;
+    let err_resp = handle_line(bad_create).await.expect("validation response");
+    assert_ne!(
+        err_resp["error"]["code"].as_i64(),
+        Some(-32601),
+        "{err_resp}"
+    );
+    assert!(err_resp["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("empty"));
+}
+
+/// `ok_response` moves its values into the reply instead of copying them
+/// through `json!` (#252), and must still serialize to the same bytes,
+/// keys in the same order, as the `json!` form it replaced.
+#[test]
+fn ok_response_serializes_like_the_json_macro_it_replaced() {
+    let result = serde_json::json!({
+        "columns": ["id", "note"],
+        "rows": [[1, null], [2, "x\"y é"], [3, {"a": [1.5, null]}]],
+        "affected_rows": 0,
+        "truncated": false,
+        "pagination": null,
+    });
+    for id in [
+        serde_json::json!(7),
+        serde_json::json!("s-1"),
+        serde_json::Value::Null,
+    ] {
+        let expected = serde_json::json!({ "jsonrpc": "2.0", "result": result, "id": id });
+        assert_eq!(
+            serde_json::to_string(&super::ok_response(id, result.clone())).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+    }
+}

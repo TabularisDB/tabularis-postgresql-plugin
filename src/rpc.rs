@@ -182,6 +182,16 @@ pub async fn handle_line(line: &str) -> Option<Value> {
         "save_blob_to_file" => handlers::blob::save_blob_to_file(id, &params).await,
         "fetch_blob_as_data_url" => handlers::blob::fetch_blob_as_data_url(id, &params).await,
 
+        // User management
+        "get_db_privilege_catalog" => handlers::users::get_db_privilege_catalog(id, &params).await,
+        "get_db_users" => handlers::users::get_db_users(id, &params).await,
+        "get_db_user_grants" => handlers::users::get_db_user_grants(id, &params).await,
+        "get_db_user_privileges" => handlers::users::get_db_user_privileges(id, &params).await,
+        "create_db_user" => handlers::users::create_db_user(id, &params).await,
+        "drop_db_user" => handlers::users::drop_db_user(id, &params).await,
+        "set_db_user_password" => handlers::users::set_db_user_password(id, &params).await,
+        "apply_db_user_privileges" => handlers::users::apply_db_user_privileges(id, &params).await,
+
         other => not_implemented(id, other),
     };
 
@@ -240,11 +250,21 @@ pub fn peek_session_id(line: &str) -> Option<String> {
 }
 
 pub fn ok_response(id: Value, result: Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "result": result,
-        "id": id,
-    })
+    object([("jsonrpc", json!("2.0")), ("result", result), ("id", id)])
+}
+
+/// A JSON object that takes ownership of `entries`' values. Use it instead
+/// of `json!` to wrap a `Value` that is already built: `json!` serializes
+/// every embedded expression again from a reference (`to_value(&v)`), a deep
+/// copy of the whole tree, which for a 100k-row result costs hundreds of
+/// megabytes (#252). Keys serialize in the same order either way.
+pub fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
+    Value::Object(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    )
 }
 
 pub fn error_response(id: Value, code: i64, message: &str) -> Value {

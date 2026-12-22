@@ -8,7 +8,8 @@
 //! `#[cfg(test)] #[path = "metadata_tests.rs"] mod metadata_tests;`.
 
 use super::{
-    build_table_ddl, column_default_value, database_list_candidates, routine_query_for_version,
+    build_table_ddl, column_default_value, database_list_candidates, is_generated_sql,
+    routine_query_for_version, top_level_fk_sql,
 };
 use serde_json::{json, Map, Value};
 
@@ -372,5 +373,34 @@ fn database_list_skips_an_empty_or_duplicate_configured_database() {
             ["postgres", "template1"],
             "configured database {configured:?}"
         );
+    }
+}
+
+// #248: a server rejects a catalog column it doesn't have, so each version
+// may only name the columns it has: `attidentity` from 10, `attgenerated`
+// from 12, `conparentid` from 11.
+#[test]
+fn is_generated_names_only_the_columns_the_server_has() {
+    for version in [120_000, 160_004] {
+        assert_eq!(
+            is_generated_sql(version),
+            "a.attgenerated <> '' OR a.attidentity = 'a'"
+        );
+    }
+    for version in [100_000, 110_016, 119_999] {
+        assert_eq!(is_generated_sql(version), "a.attidentity = 'a'");
+    }
+    for version in [90_525, 90_624, 99_999] {
+        assert_eq!(is_generated_sql(version), "false");
+    }
+}
+
+#[test]
+fn the_top_level_foreign_key_filter_needs_postgresql_11() {
+    for version in [110_000, 160_004] {
+        assert_eq!(top_level_fk_sql(version), "AND con.conparentid = 0");
+    }
+    for version in [90_525, 100_021, 109_999] {
+        assert_eq!(top_level_fk_sql(version), "");
     }
 }

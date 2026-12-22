@@ -867,6 +867,38 @@ fn prepend_search_path_statement_binds_the_schema_and_the_base_setting() {
     assert!(!PREPEND_SEARCH_PATH_SQL.contains("$3"));
 }
 
+// #248: the two-argument `current_setting` arrived in PostgreSQL 9.6, and an
+// older server rejects the whole statement over it.
+#[test]
+fn the_search_path_statements_use_current_setting_only_as_the_server_has_it() {
+    use super::{prepend_search_path_sql, read_search_path_sql, BaseSearchPath};
+    for version in [90_600, 160_004] {
+        for stored in [true, false] {
+            let base = BaseSearchPath::new(version, stored);
+            assert_eq!(base, BaseSearchPath::SnapshotOrLive);
+            assert_eq!(prepend_search_path_sql(base), PREPEND_SEARCH_PATH_SQL);
+            assert_eq!(
+                read_search_path_sql(base),
+                "SELECT current_setting($1, true), current_setting('search_path')"
+            );
+        }
+    }
+    for version in [90_525, 90_599] {
+        assert_eq!(BaseSearchPath::new(version, true), BaseSearchPath::Snapshot);
+        assert_eq!(BaseSearchPath::new(version, false), BaseSearchPath::Live);
+    }
+    for base in [BaseSearchPath::Snapshot, BaseSearchPath::Live] {
+        assert!(!prepend_search_path_sql(base).contains(", true)"));
+        assert!(!read_search_path_sql(base).contains(", true)"));
+        assert!(prepend_search_path_sql(base).contains("quote_ident($1)"));
+    }
+    assert!(prepend_search_path_sql(BaseSearchPath::Snapshot).contains("current_setting($2)"));
+    // Behind a pooler the backend may never have stored the snapshot, which a
+    // pre-9.6 server fails to read: the live path is read instead.
+    assert!(!prepend_search_path_sql(BaseSearchPath::Live).contains("$2"));
+    assert!(!read_search_path_sql(BaseSearchPath::Live).contains("current_setting($1"));
+}
+
 // PostgreSQL ends a `--` comment at `\n` *or* `\r`. A reader that only knows
 // `\n` classifies a different first keyword than the server runs (#202).
 #[test]
@@ -968,4 +1000,36 @@ fn tab_session_reads_the_manual_commit_flag() {
         Some(false)
     );
     assert_eq!(TabSession::from_params(&serde_json::json!({})), None);
+}
+
+/// `result_set` moves the rows in instead of copying them through `json!`
+/// (#252), and must still produce the same bytes as the `json!` form it
+/// replaced, for every shape of `rows` and `pagination`.
+#[test]
+fn result_set_serializes_like_the_json_macro_it_replaced() {
+    use serde_json::json;
+    let rows = vec![
+        json!([1, null, "x\"y\\z é", 1.5, -9_007_199_254_740_993_i64]),
+        json!([2, {"a": [1, {"b": null}]}, "", 0.0, 0]),
+    ];
+    let pagination = json!({ "page": 2, "page_size": 3, "total_rows": null, "has_more": true });
+    for (rows, truncated, pagination) in [
+        (rows.clone(), false, None),
+        (rows, true, Some(pagination)),
+        (Vec::new(), false, None),
+    ] {
+        let columns = vec!["a".to_string(), "b".to_string()];
+        let expected = json!({
+            "columns": columns,
+            "rows": rows,
+            "affected_rows": 0,
+            "truncated": truncated,
+            "pagination": pagination,
+        });
+        assert_eq!(
+            serde_json::to_string(&super::result_set(columns, rows, truncated, pagination))
+                .unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+    }
 }

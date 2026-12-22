@@ -1,0 +1,11 @@
+# The ubuntu-26.04 runners are x86-64-v3 systems, and their C compiler emits
+# AVX2 by default. That code ended up in the crypto library's initialization
+# and crashed the plugin with SIGILL on CPUs without AVX2 (#244). Build C/C++
+# for baseline x86-64 instead. aws-lc still selects its AVX2/AVX-512 assembly
+# at runtime, so newer CPUs keep the fast paths.
+#
+# The names carry the target, so only x86_64-unknown-linux-gnu builds read
+# them. Checked by scripts/smoke-test-baseline-cpu.sh.
+[env]
+CFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64 -mtune=generic"
+CXXFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64 -mtune=generic"

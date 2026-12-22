@@ -3611,3 +3611,425 @@ fn import_database_sql_lands_in_the_browsed_database_not_the_one_in_a_legacy_con
         "the import also created the table in the URI's database: {in_uri}"
     );
 }
+
+#[test]
+fn user_management_round_trip_through_plugin() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let db = params["database"]
+        .as_str()
+        .expect("database param must be a string")
+        .to_string();
+    let role = "live_um_role_1681";
+    let table = "live_um_table_1681";
+
+    plugin.call_ok(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP TABLE IF EXISTS public.\"{table}\"")}),
+    );
+    let _ = plugin.call(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": format!("DROP OWNED BY \"{role}\""),
+        }),
+    );
+    let _ = plugin.call(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP ROLE IF EXISTS \"{role}\"")}),
+    );
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": format!("CREATE TABLE public.\"{table}\" (id int)"),
+        }),
+    );
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let catalog = plugin.call_ok("get_db_privilege_catalog", json!({}));
+        assert_eq!(catalog["supports_host"], false);
+        assert!(catalog["global"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "CREATEDB"));
+        assert!(catalog["schema"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "USAGE"));
+        assert!(catalog["table"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "SELECT"));
+
+        plugin.call_ok(
+            "create_db_user",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "password": "initial_pw_1681!",
+                "login": true,
+            }),
+        );
+
+        let users = plugin.call_ok("get_db_users", json!({"params": params}));
+        let users_arr = users.as_array().unwrap();
+        assert!(
+            !users_arr
+                .iter()
+                .any(|u| u["user"].as_str().is_some_and(|s| s.starts_with("pg_"))),
+            "built-in pg_* roles must be filtered from get_db_users"
+        );
+        let created = users_arr
+            .iter()
+            .find(|u| u["user"] == role)
+            .expect("created role must be listed by get_db_users");
+        assert_eq!(created["host"], "");
+        assert_eq!(created["locked"], false);
+        assert_eq!(created["can_login"], true);
+
+        plugin.call_ok(
+            "set_db_user_password",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "password": "rotated_pw_1681!",
+            }),
+        );
+
+        // Global role attributes
+        plugin.call_ok(
+            "apply_db_user_privileges",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "database": null,
+                "schema": null,
+                "table": null,
+                "privileges": ["CREATEDB"],
+                "grant": true,
+            }),
+        );
+
+        // Database-level grant
+        plugin.call_ok(
+            "apply_db_user_privileges",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "database": db,
+                "schema": null,
+                "table": null,
+                "privileges": ["CONNECT"],
+                "grant": true,
+            }),
+        );
+
+        // Schema-level grant
+        plugin.call_ok(
+            "apply_db_user_privileges",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "database": null,
+                "schema": "public",
+                "table": null,
+                "privileges": ["USAGE"],
+                "grant": true,
+            }),
+        );
+
+        // Table-level grant
+        plugin.call_ok(
+            "apply_db_user_privileges",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "database": null,
+                "schema": "public",
+                "table": table,
+                "privileges": ["SELECT", "INSERT"],
+                "grant": true,
+            }),
+        );
+
+        let privs = plugin.call_ok(
+            "get_db_user_privileges",
+            json!({"params": params, "user": role, "host": ""}),
+        );
+        let sets = privs.as_array().unwrap();
+        assert!(
+            sets.iter().any(|s| {
+                s["database"].is_null()
+                    && s["schema"].is_null()
+                    && s["table"].is_null()
+                    && s["privileges"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p == "CREATEDB")
+            }),
+            "expected global CREATEDB in {sets:?}"
+        );
+        assert!(
+            sets.iter().any(|s| {
+                s["database"] == db
+                    && s["schema"].is_null()
+                    && s["table"].is_null()
+                    && s["privileges"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p == "CONNECT")
+            }),
+            "expected database CONNECT in {sets:?}"
+        );
+        assert!(
+            sets.iter().any(|s| {
+                s["database"].is_null()
+                    && s["schema"] == "public"
+                    && s["table"].is_null()
+                    && s["privileges"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p == "USAGE")
+            }),
+            "expected schema USAGE in {sets:?}"
+        );
+        assert!(
+            sets.iter().any(|s| {
+                s["database"].is_null()
+                    && s["schema"] == "public"
+                    && s["table"] == table
+                    && s["privileges"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p == "SELECT")
+            }),
+            "expected table SELECT in {sets:?}"
+        );
+
+        let raw_grants = plugin.call_ok(
+            "get_db_user_grants",
+            json!({"params": params, "user": role, "host": ""}),
+        );
+        assert!(!raw_grants.as_array().unwrap().is_empty());
+
+        // Revoke table, schema, database grants before DROP ROLE
+        for (grant_db, schema, tbl, priv_list) in [
+            (None, Some("public"), Some(table), vec!["SELECT", "INSERT"]),
+            (None, Some("public"), None, vec!["USAGE"]),
+            (Some(db.as_str()), None, None, vec!["CONNECT"]),
+        ] {
+            plugin.call_ok(
+                "apply_db_user_privileges",
+                json!({
+                    "params": params,
+                    "user": role,
+                    "host": "",
+                    "database": grant_db,
+                    "schema": schema,
+                    "table": tbl,
+                    "privileges": priv_list,
+                    "grant": false,
+                }),
+            );
+        }
+
+        plugin.call_ok(
+            "drop_db_user",
+            json!({"params": params, "user": role, "host": ""}),
+        );
+
+        let users_after = plugin.call_ok("get_db_users", json!({"params": params}));
+        assert!(
+            !users_after
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u["user"] == role),
+            "dropped role must disappear from get_db_users"
+        );
+    }));
+
+    let _ = plugin.call(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP TABLE IF EXISTS public.\"{table}\"")}),
+    );
+    let _ = plugin.call(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP ROLE IF EXISTS \"{role}\"")}),
+    );
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[test]
+fn execute_query_reports_where_each_result_column_comes_from() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let customers = format!("cs_customers_{id}");
+    let orders = format!("cs_orders_{id}");
+    let view = format!("cs_view_{id}");
+    let session = format!("col-src-{id}");
+    let run = |plugin: &mut Plugin, query: &str, extra: Value| {
+        let mut request = json!({"params": params, "query": query});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().cloned().unwrap_or_default());
+        plugin.call_ok("execute_query", request)
+    };
+    for setup in [
+        format!("CREATE TABLE public.\"{customers}\" (id int PRIMARY KEY, name text)"),
+        format!(
+            "CREATE TABLE public.\"{orders}\" \
+             (id int PRIMARY KEY, customer_id int, parent_id int, total int)"
+        ),
+        format!("CREATE VIEW public.\"{view}\" AS SELECT id, name FROM public.\"{customers}\""),
+        format!("INSERT INTO public.\"{customers}\" VALUES (1, 'ann')"),
+        format!("INSERT INTO public.\"{orders}\" VALUES (10, 1, NULL, 5), (11, 1, 10, 7)"),
+    ] {
+        run(&mut plugin, &setup, json!({}));
+    }
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let src = |table: &str, column: &str| json!({"schema": "public", "table": table, "column": column});
+
+        // A join with a label alias, a computed column and a table alias.
+        let join = format!(
+            "SELECT o.id AS order_id, c.name, o.total + 1 AS bumped \
+             FROM public.\"{orders}\" o JOIN public.\"{customers}\" c ON c.id = o.customer_id \
+             ORDER BY o.id"
+        );
+        let result = run(&mut plugin, &join, json!({}));
+        assert_eq!(
+            result["column_sources"],
+            json!([src(&orders, "id"), src(&customers, "name"), null]),
+            "the original column name is reported, not the label; an expression is null"
+        );
+        assert_eq!(result["columns"].as_array().unwrap().len(), 3);
+
+        // The same query as a paginated page (the SQL is wrapped in a subquery).
+        let paged = run(&mut plugin, &join, json!({"limit": 1, "page": 1}));
+        assert_eq!(
+            paged["column_sources"], result["column_sources"],
+            "paginated"
+        );
+
+        // With a schema set (the search path travels with the query).
+        let scoped = run(&mut plugin, &join, json!({"schema": "public"}));
+        assert_eq!(scoped["column_sources"], result["column_sources"], "schema");
+
+        // A self-join: both instances map to the same table.
+        let self_join = format!(
+            "SELECT p.id, c.id AS child_id FROM public.\"{orders}\" p \
+             JOIN public.\"{orders}\" c ON c.parent_id = p.id"
+        );
+        let result = run(&mut plugin, &self_join, json!({}));
+        assert_eq!(
+            result["column_sources"],
+            json!([src(&orders, "id"), src(&orders, "id")])
+        );
+
+        // A result without rows still reports the origins.
+        let empty = run(
+            &mut plugin,
+            &format!("SELECT id, name FROM public.\"{customers}\" WHERE false"),
+            json!({}),
+        );
+        assert_eq!(empty["rows"], json!([]));
+        assert_eq!(
+            empty["column_sources"],
+            json!([src(&customers, "id"), src(&customers, "name")])
+        );
+
+        // A view is reported as the table of its columns (the host decides
+        // what is editable from there).
+        let from_view = run(
+            &mut plugin,
+            &format!("SELECT id FROM public.\"{view}\""),
+            json!({}),
+        );
+        assert_eq!(from_view["column_sources"], json!([src(&view, "id")]));
+
+        // No table column at all: the field is left out.
+        let literal = run(&mut plugin, "SELECT 1 AS one, now() AS at", json!({}));
+        assert!(literal.get("column_sources").is_none(), "{literal}");
+
+        // A statement that writes is not looked up.
+        let write = run(
+            &mut plugin,
+            &format!("UPDATE public.\"{orders}\" SET total = total RETURNING id"),
+            json!({}),
+        );
+        assert!(write.get("column_sources").is_none(), "{write}");
+
+        // Nor is one that returns a result set, whether its columns come from a
+        // row or, without one, from the statement description.
+        for (filter, rows) in [("id = 10", json!([[10]])), ("false", json!([]))] {
+            let write = run(
+                &mut plugin,
+                &format!(
+                    "WITH touched AS (UPDATE public.\"{orders}\" SET total = total \
+                     WHERE {filter} RETURNING id) SELECT id FROM touched"
+                ),
+                json!({}),
+            );
+            assert_eq!(write["columns"], json!(["id"]), "{write}");
+            assert_eq!(write["rows"], rows, "{write}");
+            assert!(write.get("column_sources").is_none(), "{write}");
+        }
+
+        // Neither is a query inside the caller's own transaction. A session
+        // reply wraps the query result, next to the transaction state.
+        let session_params = json!({"session_id": session, "manual_commit": true});
+        run(&mut plugin, "BEGIN", session_params.clone());
+        let in_txn = run(
+            &mut plugin,
+            &format!("SELECT id FROM public.\"{customers}\""),
+            session_params.clone(),
+        );
+        assert_eq!(in_txn["in_transaction"], json!(true));
+        assert_eq!(in_txn["result"]["rows"], json!([[1]]));
+        assert!(in_txn["result"].get("column_sources").is_none(), "{in_txn}");
+        let empty_in_txn = run(
+            &mut plugin,
+            &format!("SELECT id FROM public.\"{customers}\" WHERE false"),
+            session_params,
+        );
+        assert_eq!(empty_in_txn["result"]["columns"], json!(["id"]));
+        assert_eq!(empty_in_txn["result"]["rows"], json!([]));
+        assert!(
+            empty_in_txn["result"].get("column_sources").is_none(),
+            "{empty_in_txn}"
+        );
+    }));
+    // End the session's transaction first: it still holds a lock on the tables.
+    plugin.call(
+        "execute_query",
+        json!({"params": params, "query": "ROLLBACK", "session_id": session, "manual_commit": true}),
+    );
+    plugin.call("release_session", json!({"session_id": session}));
+    for cleanup in [
+        format!("DROP VIEW public.\"{view}\""),
+        format!("DROP TABLE public.\"{orders}\", public.\"{customers}\""),
+    ] {
+        run(&mut plugin, &cleanup, json!({}));
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
