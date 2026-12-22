@@ -4033,3 +4033,215 @@ fn execute_query_reports_where_each_result_column_comes_from() {
         std::panic::resume_unwind(panic);
     }
 }
+
+#[test]
+fn server_sessions_and_blocking_chains_work_under_worker_starvation() {
+    use std::collections::{HashMap, HashSet};
+    use std::time::{Duration, Instant};
+
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let table = format!("live_sessions_{}", uuid::Uuid::new_v4().simple());
+    let holder_session = format!("holder-{}", uuid::Uuid::new_v4().simple());
+
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": format!("CREATE TABLE public.\"{table}\" (id INT PRIMARY KEY, val INT NOT NULL)"),
+        }),
+    );
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": format!("INSERT INTO public.\"{table}\" (id, val) VALUES (1, 0)"),
+        }),
+    );
+
+    // Open a pinned transaction and take a row lock so subsequent UPDATEs block.
+    let holder_params = json!({"session_id": holder_session, "manual_commit": true});
+    plugin.call_ok(
+        "execute_query",
+        json!({"params": params, "query": "BEGIN", "session_id": holder_session, "manual_commit": true}),
+    );
+    let pid_reply = plugin.call_ok(
+        "execute_query",
+        json!({"params": params, "query": "SELECT pg_backend_pid()::text", "session_id": holder_session, "manual_commit": true}),
+    );
+    let holder_pid = pid_reply["result"]["rows"][0][0]
+        .as_str()
+        .expect("holder pg_backend_pid")
+        .to_string();
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": format!("SELECT id FROM public.\"{table}\" WHERE id = 1 FOR UPDATE"),
+            "session_id": holder_params["session_id"],
+            "manual_commit": true,
+        }),
+    );
+
+    // Saturate all 4 general-lane workers with blocked UPDATEs on the locked row.
+    let update_sql = format!("UPDATE public.\"{table}\" SET val = val + 1 WHERE id = 1");
+    let mut pending_update_ids: HashSet<u64> = (0..4)
+        .map(|_| {
+            plugin.send(
+                "execute_query",
+                json!({"params": params, "query": update_sql}),
+            )
+        })
+        .collect();
+
+    let mut received: HashMap<u64, Value> = HashMap::new();
+    let read_until =
+        |plugin: &mut Plugin, received: &mut HashMap<u64, Value>, target_id: u64| -> Value {
+            loop {
+                if let Some(resp) = received.remove(&target_id) {
+                    return resp;
+                }
+                let resp = plugin.read();
+                let id = resp
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .expect("response must have numeric id");
+                if id == target_id {
+                    return resp;
+                }
+                received.insert(id, resp);
+            }
+        };
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Wait until all 4 blocked UPDATEs show up as wait edges against holder_pid.
+        // Because list_server_session_waits runs on the lifecycle lane with a
+        // one-shot connection, it answers even while all 4 general workers are stuck.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let waiter_pids: Vec<String> = loop {
+            let req_id = plugin.send("list_server_session_waits", json!({"params": params}));
+            let resp = read_until(&mut plugin, &mut received, req_id);
+            assert!(
+                resp.get("error").is_none(),
+                "list_server_session_waits failed: {resp}"
+            );
+            let result = &resp["result"];
+            assert_eq!(result["status"], json!("available"), "{result}");
+            let waiters: Vec<String> = result["waits"]
+                .as_array()
+                .expect("waits array")
+                .iter()
+                .filter(|w| w["blocking_session_id"] == json!(holder_pid))
+                .filter_map(|w| w["waiting_session_id"].as_str().map(str::to_string))
+                .collect();
+            if waiters.len() >= 4 {
+                break waiters;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for 4 blocked UPDATEs against {holder_pid}; got {waiters:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        // list_server_sessions must also respond immediately while all 4 general
+        // workers are blocked.
+        let list_id = plugin.send("list_server_sessions", json!({"params": params}));
+        let list_resp = read_until(&mut plugin, &mut received, list_id);
+        assert!(
+            list_resp.get("error").is_none(),
+            "list_server_sessions failed: {list_resp}"
+        );
+        let sessions = list_resp["result"].as_array().expect("sessions array");
+
+        // The holder is our own pinned session (`is_current: true`) and keeps its
+        // `idle in transaction` query so blockers are inspectable.
+        let holder = sessions
+            .iter()
+            .find(|s| s["id"] == json!(holder_pid))
+            .unwrap_or_else(|| panic!("holder session {holder_pid} missing from {sessions:?}"));
+        assert_eq!(holder["is_current"], json!(true), "{holder}");
+        assert!(
+            holder["state"]
+                .as_str()
+                .is_some_and(|st| st.starts_with("idle in transaction")),
+            "expected idle in transaction state, got {holder}"
+        );
+        assert!(
+            holder["query"]
+                .as_str()
+                .is_some_and(|q| q.contains("FOR UPDATE")),
+            "expected holder query to be preserved, got {holder}"
+        );
+
+        // Any plain idle session must report command = "idle" and query = null so
+        // the host's "Active only" filter excludes it.
+        for session in sessions {
+            if let Some(st) = session["state"].as_str() {
+                if st == "idle" || st.starts_with("idle (") {
+                    assert_eq!(session["command"], json!("idle"), "{session}");
+                    assert!(session["query"].is_null(), "{session}");
+                }
+            }
+        }
+
+        // Cancel one blocked waiter while the other 3 remain blocked.
+        let cancel_id = plugin.send(
+            "cancel_server_session",
+            json!({"params": params, "session_id": waiter_pids[0]}),
+        );
+        let cancel_resp = read_until(&mut plugin, &mut received, cancel_id);
+        assert!(
+            cancel_resp.get("error").is_none(),
+            "cancel_server_session failed: {cancel_resp}"
+        );
+    }));
+
+    // Terminate the holder via the lifecycle lane so any remaining blocked UPDATEs
+    // unblock immediately, then drain all 4 UPDATE responses cleanly.
+    let term_id = plugin.send(
+        "terminate_server_session",
+        json!({"params": params, "session_id": holder_pid}),
+    );
+    let _ = read_until(&mut plugin, &mut received, term_id);
+    for update_id in pending_update_ids.drain() {
+        let _ = read_until(&mut plugin, &mut received, update_id);
+    }
+
+    // With the blocked UPDATEs finished, pooled connections are back in the pool
+    // in `idle` state — verify at least one idle session is reported with
+    // command = "idle" and query = null.
+    let idle_check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let after = plugin.call_ok("list_server_sessions", json!({"params": params}));
+        let idle_sessions: Vec<&Value> = after
+            .as_array()
+            .expect("sessions array")
+            .iter()
+            .filter(|s| {
+                s["state"]
+                    .as_str()
+                    .is_some_and(|st| st == "idle" || st.starts_with("idle ("))
+            })
+            .collect();
+        assert!(
+            !idle_sessions.is_empty(),
+            "expected at least one idle pooled session after updates finished: {after}"
+        );
+        for session in idle_sessions {
+            assert_eq!(session["command"], json!("idle"), "{session}");
+            assert!(session["query"].is_null(), "{session}");
+        }
+    }));
+
+    plugin.call("release_session", json!({"session_id": holder_session}));
+    plugin.call_ok(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP TABLE IF EXISTS public.\"{table}\"")}),
+    );
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    if let Err(panic) = idle_check {
+        std::panic::resume_unwind(panic);
+    }
+}

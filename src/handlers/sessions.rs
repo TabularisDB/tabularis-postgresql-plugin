@@ -3,7 +3,7 @@
 //! `cancel_server_session`, `terminate_server_session`, and
 //! `list_server_session_waits`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde_json::{json, Value};
 use tokio_postgres::types::Type;
@@ -149,12 +149,19 @@ pub(crate) fn format_session_state(
 
 /// Normalize reported wait pairs: validate positive PIDs, drop self-edges,
 /// deduplicate, and sort deterministically by `(waiting_pid, blocking_pid)`.
-pub(crate) fn finalize_waits(pairs: Vec<(String, String)>) -> Vec<ServerSessionWait> {
+/// Also counts entries where `pg_blocking_pids` reported PID `0` (a prepared
+/// transaction with no active backend session) so callers can attach a hint.
+pub(crate) fn finalize_waits(pairs: Vec<(String, String)>) -> (Vec<ServerSessionWait>, usize) {
     let mut unique: BTreeSet<(i32, i32)> = BTreeSet::new();
+    let mut prepared_waiters: BTreeSet<i32> = BTreeSet::new();
     for (waiting_raw, blocking_raw) in pairs {
         let Ok(waiting) = parse_pg_pid(&waiting_raw) else {
             continue;
         };
+        if blocking_raw.trim() == "0" {
+            prepared_waiters.insert(waiting);
+            continue;
+        }
         let Ok(blocking) = parse_pg_pid(&blocking_raw) else {
             continue;
         };
@@ -163,13 +170,30 @@ pub(crate) fn finalize_waits(pairs: Vec<(String, String)>) -> Vec<ServerSessionW
         }
         unique.insert((waiting, blocking));
     }
-    unique
+    let waits = unique
         .into_iter()
         .map(|(waiting, blocking)| ServerSessionWait {
             waiting_session_id: waiting.to_string(),
             blocking_session_id: blocking.to_string(),
         })
-        .collect()
+        .collect();
+    (waits, prepared_waiters.len())
+}
+
+pub(crate) fn waits_result_from_pairs(pairs: Vec<(String, String)>) -> ServerSessionWaitsResult {
+    let (waits, prepared_count) = finalize_waits(pairs);
+    let mut result = ServerSessionWaitsResult::available(waits);
+    if prepared_count > 0 {
+        result.message = Some(if prepared_count == 1 {
+            "1 session is blocked by a prepared transaction (no active backend session)."
+                .to_string()
+        } else {
+            format!(
+                "{prepared_count} sessions are blocked by prepared transactions (no active backend session)."
+            )
+        });
+    }
+    result
 }
 
 /// Classify a PostgreSQL wait-query error into a structured `BlockingWaitsStatus`.
@@ -202,14 +226,61 @@ fn parse_conn_params(params: &Value) -> Result<ConnectionParams, String> {
     Ok(ConnectionParams::from_value(raw))
 }
 
-fn map_session_rows(rows: Vec<tokio_postgres::Row>) -> Vec<ServerSession> {
+/// Map raw PostgreSQL `pg_stat_activity` columns into a `ServerSession`.
+///
+/// For plain `idle` sessions, `command` is normalized to `"idle"` and `query`
+/// is cleared to `None` so the host's "Active only" filter does not treat idle
+/// connections as active or display their previous statement as current.
+/// `idle in transaction` sessions keep their last statement so blockers stay
+/// inspectable.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_server_session(
+    id: String,
+    user: String,
+    host: Option<String>,
+    database: Option<String>,
+    command_raw: Option<String>,
+    state_raw: Option<String>,
+    wait_event_type: Option<String>,
+    wait_event: Option<String>,
+    duration_ms: Option<u64>,
+    query_raw: Option<String>,
+    own_pids: &HashSet<i32>,
+) -> ServerSession {
+    let is_idle = state_raw
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("idle"));
+
+    let (command, query) = if is_idle {
+        (Some("idle".to_string()), None)
+    } else {
+        (non_empty_opt(command_raw), normalize_pg_query(query_raw))
+    };
+
+    let is_current = parse_pg_pid(&id).is_ok_and(|pid| own_pids.contains(&pid));
+
+    ServerSession {
+        id,
+        user,
+        host: non_empty_opt(host),
+        database: non_empty_opt(database),
+        command,
+        duration_ms,
+        state: format_session_state(state_raw, wait_event_type, wait_event),
+        query,
+        is_current,
+    }
+}
+
+fn map_session_rows(rows: Vec<tokio_postgres::Row>, own_pids: &HashSet<i32>) -> Vec<ServerSession> {
     rows.into_iter()
         .map(|row| {
             let id: String = row.try_get(0).unwrap_or_default();
             let user: String = row.try_get(1).unwrap_or_default();
-            let host: Option<String> = non_empty_opt(row.try_get(2).ok().flatten());
-            let database: Option<String> = non_empty_opt(row.try_get(3).ok().flatten());
-            let command: Option<String> = non_empty_opt(row.try_get(4).ok().flatten());
+            let host: Option<String> = row.try_get(2).ok().flatten();
+            let database: Option<String> = row.try_get(3).ok().flatten();
+            let command_raw: Option<String> = row.try_get(4).ok().flatten();
             let state_raw: Option<String> = row.try_get(5).ok().flatten();
             let wait_event_type: Option<String> = row.try_get(6).ok().flatten();
             let wait_event: Option<String> = row.try_get(7).ok().flatten();
@@ -218,19 +289,21 @@ fn map_session_rows(rows: Vec<tokio_postgres::Row>) -> Vec<ServerSession> {
                 .ok()
                 .flatten()
                 .and_then(|v| u64::try_from(v).ok());
-            let query: Option<String> = normalize_pg_query(row.try_get(9).ok().flatten());
+            let query_raw: Option<String> = row.try_get(9).ok().flatten();
 
-            ServerSession {
+            build_server_session(
                 id,
                 user,
                 host,
                 database,
-                command,
+                command_raw,
+                state_raw,
+                wait_event_type,
+                wait_event,
                 duration_ms,
-                state: format_session_state(state_raw, wait_event_type, wait_event),
-                query,
-                is_current: false,
-            }
+                query_raw,
+                own_pids,
+            )
         })
         .collect()
 }
@@ -241,20 +314,27 @@ pub async fn list_server_sessions(id: Value, params: &Value) -> Value {
         Err(e) => return error_response(id, -32602, &e),
     };
 
-    let rows = match client::query_rows_with_sqlstate(&conn_params, PG_SESSIONS_SQL, &[]).await {
-        Ok(rows) => rows,
-        Err((Some(ref state), _)) if state == "42703" => {
-            // PostgreSQL < 10 lacks backend_type / wait_event columns.
-            match client::query_rows_with_sqlstate(&conn_params, PG_LEGACY_SESSIONS_SQL, &[]).await
-            {
-                Ok(rows) => rows,
-                Err((_, msg)) => return error_response(id, -32000, &msg),
+    let rows =
+        match client::oneshot_query_rows_with_sqlstate(&conn_params, PG_SESSIONS_SQL, &[]).await {
+            Ok(rows) => rows,
+            Err((Some(ref state), _)) if state == "42703" => {
+                // PostgreSQL < 10 lacks backend_type / wait_event columns.
+                match client::oneshot_query_rows_with_sqlstate(
+                    &conn_params,
+                    PG_LEGACY_SESSIONS_SQL,
+                    &[],
+                )
+                .await
+                {
+                    Ok(rows) => rows,
+                    Err((_, msg)) => return error_response(id, -32000, &msg),
+                }
             }
-        }
-        Err((_, msg)) => return error_response(id, -32000, &msg),
-    };
+            Err((_, msg)) => return error_response(id, -32000, &msg),
+        };
 
-    let sessions = map_session_rows(rows);
+    let own_pids = client::own_backend_pids(&conn_params);
+    let sessions = map_session_rows(rows, &own_pids);
     match serde_json::to_value(sessions) {
         Ok(v) => ok_response(id, v),
         Err(e) => error_response(id, -32000, &format!("Failed to serialize sessions: {e}")),
@@ -268,7 +348,9 @@ pub async fn list_server_session_waits(id: Value, params: &Value) -> Value {
     };
 
     let result =
-        match client::query_rows_with_sqlstate(&conn_params, PG_BLOCKING_WAITS_SQL, &[]).await {
+        match client::oneshot_query_rows_with_sqlstate(&conn_params, PG_BLOCKING_WAITS_SQL, &[])
+            .await
+        {
             Ok(rows) => {
                 let pairs = rows
                     .into_iter()
@@ -278,7 +360,7 @@ pub async fn list_server_session_waits(id: Value, params: &Value) -> Value {
                         Some((waiting, blocking))
                     })
                     .collect();
-                ServerSessionWaitsResult::available(finalize_waits(pairs))
+                waits_result_from_pairs(pairs)
             }
             Err((sql_state, msg)) => match classify_pg_wait_error(sql_state.as_deref(), &msg) {
                 BlockingWaitsStatus::InsufficientPrivileges => {
@@ -313,7 +395,9 @@ async fn signal_backend(id: Value, params: &Value, pg_fn: &str, action_verb: &st
 
     let sql = format!("SELECT {pg_fn}($1)");
     let rows =
-        match client::query_rows_with_sqlstate(&conn_params, &sql, &[(&pid, Type::INT4)]).await {
+        match client::oneshot_query_rows_with_sqlstate(&conn_params, &sql, &[(&pid, Type::INT4)])
+            .await
+        {
             Ok(rows) => rows,
             Err((_, msg)) => return error_response(id, -32000, &msg),
         };

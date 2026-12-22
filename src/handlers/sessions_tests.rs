@@ -1,9 +1,11 @@
+use std::collections::HashSet;
+
 use crate::models::{BlockingWaitsStatus, ServerSessionWait};
 
 use super::{
-    classify_pg_wait_error, finalize_waits, format_session_state, non_empty_opt,
-    normalize_pg_query, parse_pg_pid, PG_BLOCKING_WAITS_SQL, PG_LEGACY_SESSIONS_SQL,
-    PG_SESSIONS_SQL,
+    build_server_session, classify_pg_wait_error, finalize_waits, format_session_state,
+    non_empty_opt, normalize_pg_query, parse_pg_pid, waits_result_from_pairs,
+    PG_BLOCKING_WAITS_SQL, PG_LEGACY_SESSIONS_SQL, PG_SESSIONS_SQL,
 };
 
 #[test]
@@ -85,8 +87,10 @@ fn finalize_waits_deduplicates_filters_self_and_invalid_and_sorts_numerically() 
         ("0".into(), "5".into()),    // non-positive pid
         ("100".into(), "9".into()),  // second blocker for 100
     ];
+    let (waits, prepared_count) = finalize_waits(raw);
+    assert_eq!(prepared_count, 0);
     assert_eq!(
-        finalize_waits(raw),
+        waits,
         vec![
             ServerSessionWait {
                 waiting_session_id: "20".into(),
@@ -102,6 +106,71 @@ fn finalize_waits_deduplicates_filters_self_and_invalid_and_sorts_numerically() 
             },
         ]
     );
+}
+
+#[test]
+fn waits_result_reports_prepared_transaction_blockers_in_message() {
+    let result = waits_result_from_pairs(vec![
+        ("101".into(), "0".into()),
+        ("102".into(), "55".into()),
+    ]);
+    assert_eq!(result.status, BlockingWaitsStatus::Available);
+    assert_eq!(
+        result.waits,
+        vec![ServerSessionWait {
+            waiting_session_id: "102".into(),
+            blocking_session_id: "55".into(),
+        }]
+    );
+    assert!(result
+        .message
+        .as_deref()
+        .is_some_and(|m| m.contains("prepared transaction")));
+}
+
+#[test]
+fn build_server_session_clears_idle_query_preserves_idle_in_tx_and_marks_own_pids() {
+    let own: HashSet<i32> = [200].into_iter().collect();
+
+    // Plain idle session: command -> "idle", query -> None.
+    let idle = build_server_session(
+        "101".into(),
+        "postgres".into(),
+        Some("127.0.0.1:50000".into()),
+        Some("testdb".into()),
+        Some("client backend".into()),
+        Some("idle".into()),
+        Some("Client".into()),
+        Some("ClientRead".into()),
+        Some(500),
+        Some("SELECT 'idle-last-stmt'".into()),
+        &own,
+    );
+    assert_eq!(idle.command.as_deref(), Some("idle"));
+    assert_eq!(idle.query, None);
+    assert_eq!(idle.state.as_deref(), Some("idle (Client:ClientRead)"));
+    assert!(!idle.is_current);
+
+    // Idle-in-transaction session owned by this plugin: keeps query and marks is_current.
+    let idle_in_tx = build_server_session(
+        "200".into(),
+        "postgres".into(),
+        Some("127.0.0.1:50001".into()),
+        Some("testdb".into()),
+        Some("client backend".into()),
+        Some("idle in transaction".into()),
+        Some("Client".into()),
+        Some("ClientRead".into()),
+        Some(1200),
+        Some("SELECT id FROM orders WHERE id = 1 FOR UPDATE".into()),
+        &own,
+    );
+    assert_eq!(idle_in_tx.command.as_deref(), Some("client backend"));
+    assert_eq!(
+        idle_in_tx.query.as_deref(),
+        Some("SELECT id FROM orders WHERE id = 1 FOR UPDATE")
+    );
+    assert!(idle_in_tx.is_current);
 }
 
 #[test]

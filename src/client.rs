@@ -37,7 +37,7 @@
 //! the per-connection_id refinement that plugin doesn't need yet) closes that
 //! gap.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -56,6 +56,33 @@ static POOLS: LazyLock<Mutex<HashMap<String, Pool>>> = LazyLock::new(|| Mutex::n
 /// server version costs no extra round trip after the first (#248).
 static SERVER_VERSIONS: LazyLock<Mutex<HashMap<String, i32>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Backend PIDs (`pg_backend_pid()`) created by each cached pool, used by
+/// `list_server_sessions` to mark Tabularis's own sessions (`is_current: true`).
+/// Not populated for transaction-mode poolers where the backend PID is not stable.
+static POOL_BACKEND_PIDS: LazyLock<Mutex<HashMap<String, HashSet<i32>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn forget_pool_backend_pids(key: &str) {
+    if let Ok(mut pids) = POOL_BACKEND_PIDS.lock() {
+        pids.remove(key);
+    }
+}
+
+/// Return the known backend PIDs belonging to this plugin's cached pool for
+/// `params`. Returns an empty set behind a transaction-mode pooler because
+/// backend PIDs are reassigned across transactions.
+pub(crate) fn own_backend_pids(params: &ConnectionParams) -> HashSet<i32> {
+    if params.is_transaction_pooler() {
+        return HashSet::new();
+    }
+    let key = connection_key(params);
+    POOL_BACKEND_PIDS
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).cloned())
+        .unwrap_or_default()
+}
 
 /// Format a `tokio_postgres::Error` the way the built-in driver does: for a
 /// server-side `DbError` (syntax errors, constraint violations, etc.) surface
@@ -264,14 +291,16 @@ pub async fn query_rows(
         .map_err(|e| format_pg_error(&e))
 }
 
-/// Run a query with explicit wire types and preserve the PostgreSQL SQLSTATE
-/// alongside the formatted error message for callers that classify server errors.
-pub(crate) async fn query_rows_with_sqlstate(
+/// Run a query on a dedicated one-shot connection with explicit wire types and
+/// preserve the PostgreSQL SQLSTATE alongside the formatted error message.
+/// Used by server-session RPCs so a saturated connection pool cannot block
+/// inspecting or terminating wedged sessions.
+pub(crate) async fn oneshot_query_rows_with_sqlstate(
     params: &ConnectionParams,
     query: &str,
     typed_params: &[(&(dyn ToSql + Sync), Type)],
 ) -> Result<Vec<Row>, (Option<String>, String)> {
-    let client = get_pool_client(params).await.map_err(|e| (None, e))?;
+    let client = oneshot_pool_client(params).await.map_err(|e| (None, e))?;
     client.query_typed(query, typed_params).await.map_err(|e| {
         let sql_state = e.as_db_error().map(|db| db.code().code().to_string());
         (sql_state, format_pg_error(&e))
@@ -734,6 +763,7 @@ pub(crate) async fn get_pool_client(
                 pools.remove(&key);
             }
             forget_server_version(&key);
+            forget_pool_backend_pids(&key);
             Err(format!("Connection failed: {}", format_pool_error(&e)))
         }
     }
@@ -784,6 +814,9 @@ pub fn cleanup_idle_pools() {
         // has gone idle.
         if let Ok(mut versions) = SERVER_VERSIONS.lock() {
             versions.retain(|key, _| pools.contains_key(key));
+        }
+        if let Ok(mut pids) = POOL_BACKEND_PIDS.lock() {
+            pids.retain(|key, _| pools.contains_key(key));
         }
     }
 }
@@ -921,6 +954,8 @@ async fn build_pool_impl(params: &ConnectionParams, skip_preflight: bool) -> Res
     cfg.ssl_mode = resolve_ssl_mode(params.ssl_mode.as_deref());
     let script = params.startup_script_to_run();
     let read_only_sql = read_only_session_sql(params);
+    let pid_track_key =
+        (!skip_preflight && !params.is_transaction_pooler()).then(|| connection_key(params));
 
     if uses_tls(params) {
         let tls_config = build_tls_connector(params)?;
@@ -946,6 +981,9 @@ async fn build_pool_impl(params: &ConnectionParams, skip_preflight: bool) -> Res
         // Always installed — even with no startup script the role/database
         // default must be captured, not the live (possibly modified) value.
         builder = builder.post_create(base_search_path_hook());
+        if let Some(key) = pid_track_key {
+            builder = builder.post_create(record_backend_pid_hook(key));
+        }
         builder
             .build()
             .map_err(|e| format!("Pool creation failed (TLS): {e}"))
@@ -978,6 +1016,9 @@ async fn build_pool_impl(params: &ConnectionParams, skip_preflight: bool) -> Res
         // See the TLS branch: snapshot the base search_path after any startup
         // script so `apply_search_path` prepends onto a stable base (#51).
         builder = builder.post_create(base_search_path_hook());
+        if let Some(key) = pid_track_key {
+            builder = builder.post_create(record_backend_pid_hook(key));
+        }
         builder
             .build()
             .map_err(|e| format!("Pool creation failed: {e}"))
@@ -1067,6 +1108,9 @@ async fn build_socket_pool(
     // See the NoTls branch: snapshot the base search_path after any startup
     // script so `apply_search_path` prepends onto a stable base (#51).
     builder = builder.post_create(base_search_path_hook());
+    if !skip_preflight && !params.is_transaction_pooler() {
+        builder = builder.post_create(record_backend_pid_hook(connection_key(params)));
+    }
     builder
         .build()
         .map_err(|e| format!("Pool creation failed (socket): {e}"))
@@ -1149,6 +1193,27 @@ fn base_search_path_hook() -> deadpool_postgres::Hook {
                      current_setting per-query: {}",
                     format_pg_error(&e)
                 );
+            }
+            Ok(())
+        })
+    })
+}
+
+/// Record the PostgreSQL backend PID for each newly created pooled connection
+/// so `list_server_sessions` can flag Tabularis's own sessions with
+/// `is_current: true`. Non-fatal on failure so pool creation is never blocked.
+fn record_backend_pid_hook(key: String) -> deadpool_postgres::Hook {
+    deadpool_postgres::Hook::async_fn(move |client, _metrics| {
+        let key = key.clone();
+        Box::pin(async move {
+            if let Ok(row) = client.query_typed_one("SELECT pg_backend_pid()", &[]).await {
+                if let Ok(pid) = row.try_get::<_, i32>(0) {
+                    if pid > 0 {
+                        if let Ok(mut pids) = POOL_BACKEND_PIDS.lock() {
+                            pids.entry(key).or_default().insert(pid);
+                        }
+                    }
+                }
             }
             Ok(())
         })
@@ -1691,5 +1756,6 @@ pub(crate) fn close_database_pool(params: &ConnectionParams) -> Result<(), Strin
         pool.close();
     }
     forget_server_version(&key);
+    forget_pool_backend_pids(&key);
     Ok(())
 }
