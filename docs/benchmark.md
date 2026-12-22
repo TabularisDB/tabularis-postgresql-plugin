@@ -38,10 +38,16 @@ Every sample runs in a fresh plugin process:
   response line. A reader thread drains stdout throughout.
 - **Response bytes** is the length of that line.
 - **Peak RSS** is the plugin's own high-water mark, so the harness is never
-  counted: `ru_maxrss` from `wait4` when the process is reaped on Linux and
-  macOS, and `PeakWorkingSetSize` from `GetProcessMemoryInfo` just before
-  the kill on Windows. A fresh process per sample keeps the 100k peak out of
-  the 500-row figures.
+  counted:
+  - **macOS:** `ru_maxrss` from `wait4` when the process is reaped.
+  - **Linux:** `VmHWM` from `/proc/<pid>/status`, read just before the kill.
+    Not `ru_maxrss`: on Linux a child's `ru_maxrss` starts at its parent's
+    RSS at `fork`, so it would report the harness once that grows past the
+    plugin.
+  - **Windows:** `PeakWorkingSetSize` from `GetProcessMemoryInfo`, read just
+    before the kill.
+
+  A fresh process per sample keeps the 100k peak out of the 500-row figures.
 
 After the clock stops, every returned row is compared against the formula
 for its id, along with the column list, the row count and `has_more`. An
@@ -124,21 +130,32 @@ and keep the machine on mains power with the same power plan for both runs.
 
 The **Benchmark** workflow (`.github/workflows/benchmark.yml`) does the same
 comparison on GitHub-hosted x86-64 Linux and Windows, without a local
-machine. Start it from the Actions tab or with:
+machine. It runs in two cases:
 
-```bash
-gh workflow run benchmark.yml --ref my-branch -f before=main
-```
+- **On demand,** from the Actions tab or with:
 
-- **What it compares:** `before` (default `main`) against `after`, which
-  defaults to the branch the workflow runs from. Both run on the same
-  runner, interleaved before, after, before, after, measured by the `after`
-  revision's harness.
+  ```bash
+  gh workflow run benchmark.yml --ref my-branch -f before=main
+  ```
+
+  This compares `before` against `after`, which defaults to the branch the
+  workflow runs from. If `before` is left empty, it uses the latest release
+  tag.
+- **On every release PR:** a branch named `chore/release-*` or `release/*`,
+  or a title starting `chore: release`. That compares the PR with the latest
+  release tag, so each release has a record of how it moved against the one
+  before it.
+
+Details:
+
+- **How it compares:** both revisions run on the same runner, interleaved
+  before, after, before, after, measured by the `after` revision's harness.
 - **Servers:** Linux uses the `postgres:16` image the live CI job uses.
   Windows uses the PostgreSQL the runner image ships, so its server version
   differs; each report header records it.
 - **Results:** in the run's summary and as `benchmark-linux-x64` and
-  `benchmark-win-x64` artifacts.
+  `benchmark-win-x64` artifacts. The check reports; it doesn't fail on a
+  slower or bigger result, only when a sample errors or returns wrong rows.
 
 Shared runners vary from run to run, so treat latency as rough. Peak memory
 is much steadier, and is what the workflow is mainly for.
