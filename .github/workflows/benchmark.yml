@@ -28,7 +28,7 @@ permissions:
 
 jobs:
   benchmark:
-    name: ${{ matrix.os }}
+    name: Benchmark (${{ matrix.os }})
     # On a PR, only a release PR: branch `chore/release-*` or `release/*`,
     # or a `chore: release` title (both branch styles have been used).
     if: >-
