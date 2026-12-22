@@ -1,16 +1,19 @@
 # Runs the opt-in plugin benchmark (tests/bench.rs, docs/benchmark.md) on
 # GitHub-hosted x86-64 Linux and Windows, comparing two revisions on the same
-# runner. Started by hand only: shared runners are noisy for latency, so
-# this is for before/after numbers on a change, not for CI gating.
+# runner. Shared runners are noisy for latency, so it reports and never
+# gates: it runs on demand, and on release PRs to compare the release with
+# the one before it.
 name: Benchmark
 
 on:
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       before:
-        description: Revision to measure first (branch, tag or SHA)
+        description: Revision to measure first (branch, tag or SHA; empty = latest release tag)
         default: main
-        required: true
+        required: false
       after:
         description: Revision to compare against it (defaults to the branch this is run from)
         default: ""
@@ -26,6 +29,13 @@ permissions:
 jobs:
   benchmark:
     name: ${{ matrix.os }}
+    # On a PR, only a release PR: branch `chore/release-*` or `release/*`,
+    # or a `chore: release` title (both branch styles have been used).
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || startsWith(github.head_ref, 'chore/release')
+      || startsWith(github.head_ref, 'release/')
+      || startsWith(github.event.pull_request.title, 'chore: release')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -45,17 +55,35 @@ jobs:
       PGHOST: 127.0.0.1
       PGUSER: postgres
       PGDATABASE: testdb
-      BENCH_SAMPLES: ${{ inputs.samples }}
+      BENCH_SAMPLES: ${{ inputs.samples || 9 }}
     steps:
+      # A release PR is measured against the latest release tag; on demand,
+      # against the `before` input.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.before }}
-          path: before
+          path: after
+          ref: ${{ inputs.after || github.event.pull_request.head.sha || github.ref }}
+          fetch-depth: 0
+
+      - name: Pick the baseline
+        id: baseline
+        env:
+          BEFORE: ${{ inputs.before }}
+        run: |
+          if [ -n "$BEFORE" ]; then
+            ref="$BEFORE"
+          else
+            # Newest by date: a version sort ranks v1.0.0 below v1.0.0-rc.N.
+            ref=$(git -C after for-each-ref --sort=-creatordate --count=1 \
+              --format='%(refname:short)' 'refs/tags/v*')
+          fi
+          echo "Baseline: $ref"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.after || github.ref }}
-          path: after
+          ref: ${{ steps.baseline.outputs.ref }}
+          path: before
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
