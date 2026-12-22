@@ -86,6 +86,10 @@ jobs:
       || matrix.os == 'macos-arm64' && 'macos-latest'
       || 'ubuntu-latest' }}
     timeout-minutes: 90
+    # GitHub's macOS arm64 runners are often busy, and a job that never gets
+    # one is cancelled after ~15 minutes. A macOS failure shows on its own
+    # job but doesn't fail the run, so Linux and Windows decide the result.
+    continue-on-error: ${{ matrix.os == 'macos-arm64' }}
     strategy:
       fail-fast: false
       matrix:

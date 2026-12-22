@@ -160,6 +160,11 @@ Details:
 - **Results:** in the run's summary and as `benchmark-<os>` artifacts
   (`linux-x64`, `win-x64`, `macos-arm64`). The check reports; it doesn't fail on a
   slower or bigger result, only when a sample errors or returns wrong rows.
+- **macOS doesn't decide the result.** GitHub's macOS arm64 runners are often
+  busy, and a job that never gets one is cancelled after about 15 minutes.
+  So a macOS failure shows on its own job but leaves the run green, and Linux
+  and Windows decide whether the check passes. Re-run the macOS job if you
+  need its numbers.
 
 Shared runners vary from run to run, so treat latency as rough. Peak memory
 is much steadier, and is what the workflow is mainly for.
