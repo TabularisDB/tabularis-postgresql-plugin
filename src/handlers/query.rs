@@ -7,7 +7,9 @@ use tokio_postgres::types::{ToSql, Type};
 
 use crate::cancel;
 use crate::client;
+use crate::column_origins::{self, ColumnOrigin};
 use crate::extract::extract_value;
+use crate::handlers::read_only::Discard;
 use crate::models::{inner_params, ConnectionParams};
 use crate::rpc::{error_response, object, ok_response};
 use crate::session;
@@ -189,6 +191,11 @@ async fn run_batch_in_session(
     let manual_commit = session.is_some_and(|tab| tab.manual_commit);
 
     let mut results: Vec<Value> = Vec::new();
+    // The origins of each result's columns, aligned with `results`. They are
+    // looked up together after the last statement: a lookup that times out
+    // costs the connection, and until then later statements may need the
+    // session state on it (a `SET`, a temp table).
+    let mut origins: Vec<Vec<ColumnOrigin>> = Vec::new();
     for query in queries {
         if starts_manual_transaction(manual_commit, in_transaction, query) {
             begin_manual_transaction(&pg_client, conn_params, pending_search_path.take(), base)
@@ -303,7 +310,9 @@ async fn run_batch_in_session(
                     // map entry while it runs, then re-register for the shared
                     // client before the next iteration.
                     drop(cancel_guard.take());
-                    let result = exec_query_pooled_txn(
+                    // The one-shot client is dropped right here: the columns
+                    // are named on the shared one, with the rest of the batch.
+                    let ran = pooled_txn(
                         conn_params,
                         query,
                         limit,
@@ -312,15 +321,21 @@ async fn run_batch_in_session(
                         request_id,
                         /* read_only = */ false,
                     )
-                    .await;
+                    .await
+                    .map(|(_, _, found)| found);
                     cancel_guard = Some(cancel::CancelGuard::register(
                         request_id.as_u64(),
                         &pg_client,
                         conn_params.clone(),
                     ));
+                    let (result, origins) = match ran {
+                        Ok((result, origins)) => (Ok(result), origins),
+                        Err(e) => (Err(e), Vec::new()),
+                    };
                     QueryOutcome {
                         result,
                         txn_aborted: false,
+                        origins,
                     }
                 }
             } else {
@@ -347,6 +362,14 @@ async fn run_batch_in_session(
                 }
             };
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+        // A result read inside the caller's own transaction goes without
+        // `column_sources`: it may show tables no other session can see yet.
+        origins.push(if in_transaction {
+            Vec::new()
+        } else {
+            outcome.origins
+        });
 
         in_transaction = in_transaction_after_outcome(
             transaction_effect(query),
@@ -381,20 +404,25 @@ async fn run_batch_in_session(
             })),
         }
     }
-    // `cancel_guard` drops here, deregistering the cancel handle before the
-    // connection is re-pinned or released below, so a cancel racing the end
-    // of the batch can't target a query that's already done. It is `Some`
-    // here except after a final one-shot query (which left it `None`); a `None`
-    // drop is a no-op, so the map is clean either way.
-    drop(cancel_guard);
-
-    match slot.as_mut() {
-        Some(slot) if in_transaction => slot.pin(pg_client),
-        _ => {
-            if in_transaction {
-                session::rollback_and_release(pg_client).await;
-            }
+    // Every arm deregisters the cancel handle before the connection is
+    // re-pinned or released, so a cancel racing the end of the batch can't
+    // target a query that's already done.
+    if in_transaction {
+        // The transaction is the caller's, so nothing is looked up on this
+        // connection, also not for the results read before it was opened.
+        drop(cancel_guard);
+        match slot.as_mut() {
+            Some(slot) => slot.pin(pg_client),
+            None => session::rollback_and_release(pg_client).await,
         }
+    } else if let Some(guard) = cancel_guard {
+        let held = Discard::new(pg_client, conn_params.clone());
+        let mut found: Vec<_> = results
+            .iter_mut()
+            .zip(origins)
+            .map(|(statement, origins)| (&mut statement["result"], origins))
+            .collect();
+        name_columns(held, guard, &mut found).await;
     }
 
     Ok((results, in_transaction))
@@ -635,7 +663,7 @@ async fn exec_query(
     // Register a cancel handle for this in-flight query (#126). The guard
     // deregisters on drop — at every return path below, Ok or Err — so a
     // late cancel for a reused id can't target a later query.
-    let _cancel_guard =
+    let cancel_guard =
         cancel::CancelGuard::register(request_id.as_u64(), &pg_client, conn_params.clone());
 
     // Set search_path if schema is specified, in the statement's own round
@@ -669,7 +697,33 @@ async fn exec_query(
         !outcome.txn_aborted,
         "single-query path is never in a transaction; txn_aborted must be false"
     );
-    outcome.result
+    let (mut result, origins) = outcome.into_result()?;
+    let held = Discard::new(pg_client, conn_params.clone());
+    name_columns(held, cancel_guard, &mut [(&mut result, origins)]).await;
+    Ok(result)
+}
+
+/// Adds `column_sources` to each result in `found`, with one catalog query for
+/// all of them, and hands the connection back.
+///
+/// Runs after the statements' own transactions have ended, so it can only cost
+/// a result its `column_sources`, never the result. A lookup that times out is
+/// cancelled on the server and its connection closed (see [`Discard`]), so
+/// neither the lookup nor a late cancel can reach the next borrower.
+async fn name_columns(
+    mut held: Discard,
+    cancel_guard: cancel::CancelGuard,
+    found: &mut [(&mut Value, Vec<ColumnOrigin>)],
+) {
+    let origins: Vec<ColumnOrigin> = found.iter().flat_map(|(_, o)| o).copied().collect();
+    let keys = column_origins::lookup_keys(&origins);
+    let Some(names) = column_origins::lookup(held.client(), &keys).await else {
+        return;
+    };
+    held.release(cancel_guard);
+    for (result, origins) in found {
+        column_origins::insert_column_sources(result, origins, &names);
+    }
 }
 
 /// Bounded lifetime of the transaction-pooler pinned path *and* the
@@ -763,12 +817,26 @@ impl OpenTransaction {
 /// `exec_query_on_client` with `in_transaction=true` (it runs inside
 /// `pin_pooled_txn`'s own BEGIN/COMMIT), so a runtime error there CAN set
 /// `txn_aborted=true`. But `run_pinned_body` intentionally ignores the flag
-/// (returns only `outcome.result`) — `pin_pooled_txn` owns the one-shot
-/// client's transaction lifecycle and ROLLBACKs on `Err` regardless. So
+/// (returns only the result and its origins) — `pin_pooled_txn` owns the
+/// one-shot client's transaction lifecycle and ROLLBACKs on `Err` regardless. So
 /// `txn_aborted=true` on that path does not flow to a batch caller.
 pub(crate) struct QueryOutcome {
     pub(crate) result: Result<Value, String>,
     pub(crate) txn_aborted: bool,
+    /// Where the result's columns come from, for the caller to look up once
+    /// the statement's transaction is over. Empty when there is nothing to
+    /// look up: an error, no statement description at hand, or a statement
+    /// [`reads_only`] does not accept.
+    pub(crate) origins: Vec<ColumnOrigin>,
+}
+
+impl QueryOutcome {
+    /// The result with its column origins, for a caller that tracks the
+    /// transaction itself.
+    pub(crate) fn into_result(self) -> Result<(Value, Vec<ColumnOrigin>), String> {
+        let origins = self.origins;
+        self.result.map(|result| (result, origins))
+    }
 }
 
 /// Whether a failed pre-resolve `prepare` should short-circuit (ROLLBACK +
@@ -914,6 +982,10 @@ fn in_transaction_after_outcome(
 /// regardless).
 ///
 /// `read_only` makes this a protected call (`execute_read_only_query`).
+///
+/// The result's columns are named after the transaction has ended and outside
+/// its timeout: by then the statement may have committed a write, and an error
+/// would invite the caller to run it again.
 pub(crate) async fn exec_query_pooled_txn(
     conn_params: &ConnectionParams,
     query: &str,
@@ -923,6 +995,33 @@ pub(crate) async fn exec_query_pooled_txn(
     request_id: &Value,
     read_only: bool,
 ) -> Result<Value, String> {
+    let (pg_client, cancel_guard, (mut result, origins)) = pooled_txn(
+        conn_params,
+        query,
+        limit,
+        page,
+        schema,
+        request_id,
+        read_only,
+    )
+    .await?;
+    let held = Discard::new(pg_client, conn_params.clone());
+    name_columns(held, cancel_guard, &mut [(&mut result, origins)]).await;
+    Ok(result)
+}
+
+/// [`exec_query_pooled_txn`] up to the end of the transaction. Answers the
+/// result, the origins of its columns, and the idle one-shot client with its
+/// cancel guard.
+async fn pooled_txn(
+    conn_params: &ConnectionParams,
+    query: &str,
+    limit: Option<u32>,
+    page: u32,
+    schema: Option<&str>,
+    request_id: &Value,
+    read_only: bool,
+) -> Result<(PgClient, cancel::CancelGuard, (Value, Vec<ColumnOrigin>)), String> {
     // Claimed before the connection exists, so a `cancel` that arrives while it
     // is still being opened is remembered instead of dropped.
     let cancel_guard = cancel::CancelGuard::reserve(request_id.as_u64());
@@ -957,7 +1056,7 @@ pub(crate) async fn exec_query_pooled_txn(
     })
     .await
     {
-        Ok(inner) => inner,
+        Ok(inner) => inner.map(|found| (pg_client, cancel_guard, found)),
         Err(_elapsed) => Err(format!(
             "Query timed out after {}s on a transaction-mode pooler. \
              This is the known #160/#163 failure mode when the pooler can't \
@@ -992,7 +1091,7 @@ async fn pin_pooled_txn(
     page: u32,
     schema: Option<(&str, BaseSearchPath)>,
     protected_call: Option<&cancel::CancelGuard>,
-) -> Result<Value, String> {
+) -> Result<(Value, Vec<ColumnOrigin>), String> {
     let read_only = protected_call.is_some();
     // Pin the backend for the whole sequence. A protected call opens the
     // transaction read-only and always ends it with ROLLBACK, so the server
@@ -1072,7 +1171,7 @@ async fn run_pinned_body(
     page: u32,
     schema: Option<(&str, BaseSearchPath)>,
     read_only: bool,
-) -> Result<Value, String> {
+) -> Result<(Value, Vec<ColumnOrigin>), String> {
     // Clear stale server-side prepared statements left by a previous
     // assignment's typeinfo query (or the connection's prior use).
     pg_client
@@ -1117,7 +1216,7 @@ async fn run_pinned_body(
     // (line ~744-748) already ROLLBACKs on `run_pinned_body`'s `Err` and the
     // one-shot client drops (closing the connection) regardless. The
     // `txn_aborted` signal itself is intentionally ignored on this path —
-    // `run_pinned_body` returns only `outcome.result`, and `pin_pinned_txn`
+    // `run_pinned_body` returns only the result and its origins, and `pin_pinned_txn`
     // owns the transaction lifecycle (BEGIN/COMMIT/ROLLBACK) for the one-shot
     // client. So `txn_aborted=true` here does NOT flow to a batch caller's
     // `in_transaction_after_outcome` (there is no batch caller — this is the
@@ -1154,8 +1253,9 @@ async fn run_pinned_body(
     // `txn_aborted` may be `true` here (a #181 runtime-error classification on
     // the `query_typed` path), but it's intentionally ignored — `pin_pooled_txn`
     // owns the one-shot client's transaction lifecycle and ROLLBACKs on this
-    // function's `Err` regardless. Only `outcome.result` propagates.
-    outcome.result
+    // function's `Err` regardless. The column origins go up with the result:
+    // looking them up here could abort the transaction before its `COMMIT`.
+    outcome.into_result()
 }
 
 /// Read the connection's base `search_path` and set it locally (`SET LOCAL`)
@@ -1462,6 +1562,9 @@ pub(crate) async fn exec_query_on_client(
 ) -> QueryOutcome {
     let in_transaction = transaction.is_open();
     let caller_ends_transaction = transaction.ended_by_caller();
+    // Only a statement that reads is worth naming columns for. The lookup itself
+    // is the caller's, once the transaction this runs in is over.
+    let wants_origins = reads_only(query);
     // Check if the statement returns a result set
     if !returns_result_set(query) {
         // Unnamed-statement protocol (`execute_typed`) — pooler-safe under
@@ -1529,6 +1632,7 @@ pub(crate) async fn exec_query_on_client(
         return QueryOutcome {
             result,
             txn_aborted,
+            origins: Vec::new(),
         };
     }
 
@@ -1724,6 +1828,7 @@ pub(crate) async fn exec_query_on_client(
                     },
                 )),
                 txn_aborted: true,
+                origins: Vec::new(),
             };
         }
         // else: outside a transaction — preserve the recoverable swallow
@@ -1791,6 +1896,7 @@ pub(crate) async fn exec_query_on_client(
                         POOLED_TXN_TIMEOUT.as_secs()
                     )),
                     txn_aborted: false,
+                    origins: Vec::new(),
                 };
             }
         }
@@ -1836,6 +1942,7 @@ pub(crate) async fn exec_query_on_client(
                     msg
                 }),
                 txn_aborted,
+                origins: Vec::new(),
             };
         }
     };
@@ -1860,32 +1967,34 @@ pub(crate) async fn exec_query_on_client(
         // open transaction; `txn_aborted` stays `false`.) A timeout is treated
         // as "columns unavailable" (`vec![]`), matching the existing failure
         // shape.
-        let columns: Vec<String> = if let Some(stmt) = prepared.as_ref() {
-            stmt.columns()
-                .iter()
-                .map(|c| c.name().to_string())
-                .collect()
-        } else if pre_resolve_types {
+        let described = if prepared.is_none() && pre_resolve_types {
             // Pre-resolve was attempted but failed; try once more for column
             // discovery (the pre-#166 behavior for direct empty result sets).
-            let discovery = if prepare_err.is_some() {
+            if prepare_err.is_some() {
                 tokio::time::timeout(POOLED_TXN_TIMEOUT, pg_client.prepare(&final_query))
                     .await
                     .ok()
                     .and_then(|r| r.ok())
             } else {
                 pg_client.prepare(&final_query).await.ok()
-            };
-            if let Some(stmt) = discovery {
-                stmt.columns()
-                    .iter()
-                    .map(|c| c.name().to_string())
-                    .collect()
-            } else {
-                vec![]
             }
         } else {
-            vec![]
+            prepared
+        };
+        // Names and origins come from the same description, whichever of the
+        // two prepares provided it.
+        let described_columns = described
+            .as_ref()
+            .map(|stmt| stmt.columns())
+            .unwrap_or_default();
+        let columns: Vec<String> = described_columns
+            .iter()
+            .map(|c| c.name().to_string())
+            .collect();
+        let origins = if wants_origins {
+            column_origins::origins_of(described_columns)
+        } else {
+            Vec::new()
         };
 
         let pagination = if is_paginated {
@@ -1902,6 +2011,7 @@ pub(crate) async fn exec_query_on_client(
         return QueryOutcome {
             result: Ok(result_set(columns, Vec::new(), false, pagination)),
             txn_aborted: false,
+            origins,
         };
     }
 
@@ -1947,9 +2057,16 @@ pub(crate) async fn exec_query_on_client(
         None
     };
 
+    let origins = if wants_origins {
+        column_origins::origins_of(rows[0].columns())
+    } else {
+        Vec::new()
+    };
+
     QueryOutcome {
         result: Ok(result_set(columns, json_rows, truncated, pagination)),
         txn_aborted: false,
+        origins,
     }
 }
 
