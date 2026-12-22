@@ -176,29 +176,23 @@ fn build_server_session_clears_idle_query_preserves_idle_in_tx_and_marks_own_pid
 #[test]
 fn classifies_postgres_wait_errors_by_sqlstate_and_message() {
     assert_eq!(
-        classify_pg_wait_error(Some("42501"), "permission denied for view pg_stat_activity"),
+        classify_pg_wait_error("42501", "permission denied for view pg_stat_activity"),
         BlockingWaitsStatus::InsufficientPrivileges
     );
     assert_eq!(
-        classify_pg_wait_error(
-            Some("42883"),
-            "function pg_blocking_pids(integer) does not exist"
-        ),
+        classify_pg_wait_error("42883", "function pg_blocking_pids(integer) does not exist"),
         BlockingWaitsStatus::Unavailable
     );
     assert_eq!(
-        classify_pg_wait_error(Some("42P01"), "relation pg_stat_activity does not exist"),
+        classify_pg_wait_error("42P01", "relation pg_stat_activity does not exist"),
         BlockingWaitsStatus::Unavailable
     );
     assert_eq!(
-        classify_pg_wait_error(None, "ERROR: must be superuser to inspect all sessions"),
-        BlockingWaitsStatus::InsufficientPrivileges
+        classify_pg_wait_error("42703", "column a.wait_event_type does not exist"),
+        BlockingWaitsStatus::Unavailable
     );
     assert_eq!(
-        classify_pg_wait_error(
-            Some("57014"),
-            "canceling statement due to statement timeout"
-        ),
+        classify_pg_wait_error("57014", "canceling statement due to statement timeout"),
         BlockingWaitsStatus::Unavailable
     );
 }
@@ -207,7 +201,10 @@ fn classifies_postgres_wait_errors_by_sqlstate_and_message() {
 fn session_and_wait_queries_exclude_observer_backend() {
     assert!(PG_SESSIONS_SQL.contains("pid <> pg_backend_pid()"));
     assert!(PG_SESSIONS_SQL.contains("backend_type = 'client backend'"));
+    assert!(PG_SESSIONS_SQL.contains("state_change"));
     assert!(PG_LEGACY_SESSIONS_SQL.contains("pid <> pg_backend_pid()"));
+    assert!(PG_LEGACY_SESSIONS_SQL.contains("state_change"));
     assert!(PG_BLOCKING_WAITS_SQL.contains("a.pid <> pg_backend_pid()"));
+    assert!(PG_BLOCKING_WAITS_SQL.contains("a.wait_event_type = 'Lock'"));
     assert!(PG_BLOCKING_WAITS_SQL.contains("blocker_pid <> pg_backend_pid()"));
 }

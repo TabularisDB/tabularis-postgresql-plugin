@@ -35,8 +35,12 @@ SELECT
     wait_event_type::text AS wait_event_type,
     wait_event::text AS wait_event,
     CASE
-        WHEN query_start IS NOT NULL
+        WHEN state = 'active' AND query_start IS NOT NULL
             THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - query_start)) * 1000))::bigint
+        WHEN state LIKE 'idle in transaction%' AND xact_start IS NOT NULL
+            THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - xact_start)) * 1000))::bigint
+        WHEN state_change IS NOT NULL
+            THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - state_change)) * 1000))::bigint
         ELSE NULL
     END AS duration_ms,
     query::text AS query
@@ -67,8 +71,12 @@ SELECT
     NULL::text AS wait_event_type,
     NULL::text AS wait_event,
     CASE
-        WHEN query_start IS NOT NULL
+        WHEN state = 'active' AND query_start IS NOT NULL
             THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - query_start)) * 1000))::bigint
+        WHEN state LIKE 'idle in transaction%' AND xact_start IS NOT NULL
+            THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - xact_start)) * 1000))::bigint
+        WHEN state_change IS NOT NULL
+            THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - state_change)) * 1000))::bigint
         ELSE NULL
     END AS duration_ms,
     query::text AS query
@@ -78,6 +86,8 @@ ORDER BY duration_ms DESC NULLS LAST, pid ASC
 "#;
 
 /// Lock-wait edges via `pg_blocking_pids(pid)` (PostgreSQL 9.6+).
+/// Filters to `wait_event_type = 'Lock'` first so `pg_blocking_pids` does not
+/// take lock-manager partition locks for every idle backend on busy servers.
 pub(crate) const PG_BLOCKING_WAITS_SQL: &str = r#"
 SELECT
     a.pid::text AS waiting_session_id,
@@ -85,6 +95,7 @@ SELECT
 FROM pg_stat_activity AS a
 CROSS JOIN LATERAL unnest(pg_blocking_pids(a.pid)) AS blocker_pid
 WHERE a.pid <> pg_backend_pid()
+  AND a.wait_event_type = 'Lock'
   AND blocker_pid <> pg_backend_pid()
 ORDER BY a.pid ASC, blocker_pid ASC
 "#;
@@ -196,15 +207,15 @@ pub(crate) fn waits_result_from_pairs(pairs: Vec<(String, String)>) -> ServerSes
     result
 }
 
-/// Classify a PostgreSQL wait-query error into a structured `BlockingWaitsStatus`.
-pub(crate) fn classify_pg_wait_error(
-    sql_state: Option<&str>,
-    message: &str,
-) -> BlockingWaitsStatus {
-    if matches!(sql_state, Some("42501")) {
+/// Classify a PostgreSQL server SQLSTATE from the wait query into a structured
+/// `BlockingWaitsStatus`. Only called for real server errors (`sql_state: Some`);
+/// transport/pool/connect failures (`sql_state: None`) are surfaced as JSON-RPC
+/// errors instead.
+pub(crate) fn classify_pg_wait_error(sql_state: &str, message: &str) -> BlockingWaitsStatus {
+    if sql_state == "42501" {
         return BlockingWaitsStatus::InsufficientPrivileges;
     }
-    if matches!(sql_state, Some("42883" | "42P01")) {
+    if matches!(sql_state, "42883" | "42P01" | "42703") {
         return BlockingWaitsStatus::Unavailable;
     }
     let lower = message.to_ascii_lowercase();
@@ -362,7 +373,8 @@ pub async fn list_server_session_waits(id: Value, params: &Value) -> Value {
                     .collect();
                 waits_result_from_pairs(pairs)
             }
-            Err((sql_state, msg)) => match classify_pg_wait_error(sql_state.as_deref(), &msg) {
+            Err((None, msg)) => return error_response(id, -32000, &msg),
+            Err((Some(sql_state), msg)) => match classify_pg_wait_error(&sql_state, &msg) {
                 BlockingWaitsStatus::InsufficientPrivileges => {
                     ServerSessionWaitsResult::insufficient_privileges(Some(msg))
                 }
@@ -402,21 +414,26 @@ async fn signal_backend(id: Value, params: &Value, pg_fn: &str, action_verb: &st
             Err((_, msg)) => return error_response(id, -32000, &msg),
         };
 
-    let signalled = rows
-        .first()
-        .and_then(|r| r.try_get::<_, bool>(0).ok())
-        .unwrap_or(false);
-    if !signalled {
-        return error_response(
+    match rows.first().map(|r| r.try_get::<_, bool>(0)) {
+        Some(Ok(true)) => ok_response(id, json!(null)),
+        Some(Ok(false)) => error_response(
             id,
             -32000,
             &format!(
                 "Failed to {action_verb} session {pid}: session may have ended or requires higher privileges"
             ),
-        );
+        ),
+        Some(Err(e)) => error_response(
+            id,
+            -32000,
+            &format!("Failed to decode {pg_fn}({pid}) result: {e}"),
+        ),
+        None => error_response(
+            id,
+            -32000,
+            &format!("Unexpected empty result from {pg_fn}({pid})"),
+        ),
     }
-
-    ok_response(id, json!(null))
 }
 
 pub async fn cancel_server_session(id: Value, params: &Value) -> Value {
