@@ -172,9 +172,12 @@ jobs:
             "$PGBIN/pg_isready" -h 127.0.0.1 -p 5432 && break
             sleep 2
           done
-          "$PGBIN/createuser" -h 127.0.0.1 -s postgres
-          "$PGBIN/psql" -h 127.0.0.1 -d postgres -c "ALTER ROLE postgres PASSWORD 'password'"
-          "$PGBIN/createdb" -h 127.0.0.1 -O postgres testdb
+          # As the runner's own superuser: the job's PGUSER=postgres
+          # doesn't exist until this creates it.
+          "$PGBIN/createuser" -h 127.0.0.1 -U "$USER" -s postgres
+          "$PGBIN/psql" -h 127.0.0.1 -U "$USER" -d postgres \
+            -c "ALTER ROLE postgres PASSWORD 'password'"
+          "$PGBIN/createdb" -h 127.0.0.1 -U "$USER" -O postgres testdb
           echo "PGPORT=5432" >> "$GITHUB_ENV"
           echo "PGPASSWORD=password" >> "$GITHUB_ENV"
 
