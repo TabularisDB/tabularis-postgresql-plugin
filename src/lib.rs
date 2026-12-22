@@ -12,6 +12,9 @@ pub mod binding;
 mod binding_tests;
 pub mod cancel;
 pub mod client;
+pub mod column_origins;
+#[cfg(test)]
+mod column_origins_tests;
 pub mod error;
 pub mod extract;
 #[cfg(test)]
