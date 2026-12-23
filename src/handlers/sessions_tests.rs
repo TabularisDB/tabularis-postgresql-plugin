@@ -218,8 +218,27 @@ fn session_and_wait_queries_exclude_observer_backend() {
 fn every_version_reports_command_the_same_way() {
     assert!(PG_SESSIONS_SQL.contains("NULLIF(backend_type::text, '') AS command"));
     for legacy in [PG_96_SESSIONS_SQL, PG_95_SESSIONS_SQL] {
-        assert!(legacy.contains("'client backend'::text AS command"));
+        assert!(legacy.contains(
+            "CASE WHEN query LIKE 'autovacuum:%' THEN 'autovacuum worker' ELSE 'client backend' END::text"
+        ));
         assert!(!legacy.contains("application_name"));
+    }
+}
+
+/// #262: a background backend that blocks a lock waiter is listed, so every
+/// edge `list_server_session_waits` reports ends at a listed session. Before
+/// 10 every backend `pg_stat_activity` shows is listed already.
+#[test]
+fn sessions_include_background_blockers() {
+    assert!(PG_SESSIONS_SQL.contains(
+        "OR pid IN (
+        SELECT unnest(pg_blocking_pids(w.pid))
+        FROM pg_stat_activity AS w
+        WHERE w.wait_event_type = 'Lock'
+    )"
+    ));
+    for legacy in [PG_96_SESSIONS_SQL, PG_95_SESSIONS_SQL] {
+        assert!(!legacy.contains("backend_type"));
     }
 }
 
