@@ -4,6 +4,8 @@
 # column or function an older server lacks: `current_setting(name, true)` (9.6),
 # `pg_attribute.attidentity` (10), `pg_class.relispartition` (10),
 # `pg_constraint.conparentid` (11) and `pg_attribute.attgenerated` (12).
+# `list_server_sessions` picks its query by version too (#263): 9.5 has only
+# `waiting`, 9.6 adds the wait events, 10 adds `backend_type`.
 #
 # The live test suites cannot run here as they are: their fixtures use syntax
 # newer than these servers (procedures, `xid8`, `DROP DATABASE ... WITH
@@ -62,6 +64,24 @@ call execute_query '{"schema": "old_compat", "query": "SELECT label FROM parent"
 call execute_query '{"schema": "old_compat", "query": "SHOW search_path", "limit": 10, "page": 1}' \
   '.rows[0][0] | startswith("old_compat, ")'
 call read_rows '{"schema": "old_compat", "query": "SELECT label FROM parent"}' '.rows == [["a"]]'
+
+# A lock wait (#263): one session holds a row lock, a second blocks on it.
+# Every version must report the waiter as waiting on a lock, and fill the
+# Command column the same way, never with application_name.
+psql -v ON_ERROR_STOP=1 -q -d "$PGDATABASE" -c \
+  "CREATE TABLE old_compat.locked (id int PRIMARY KEY); INSERT INTO old_compat.locked VALUES (1)"
+PGAPPNAME=lock-holder psql -q -d "$PGDATABASE" -c \
+  "BEGIN; SELECT id FROM old_compat.locked WHERE id = 1 FOR UPDATE; SELECT pg_sleep(5); COMMIT" >/dev/null &
+holder=$!
+sleep 1
+PGAPPNAME=lock-waiter psql -q -d "$PGDATABASE" -c "UPDATE old_compat.locked SET id = 1 WHERE id = 1" >/dev/null &
+waiter=$!
+sleep 1
+call list_server_sessions '{}' \
+  'map(select((.query // "") | startswith("UPDATE old_compat.locked")))
+   | length == 1 and (.[0].state | startswith("active (Lock")) and .[0].command == "client backend"'
+call list_server_sessions '{}' 'map(.command) | index("lock-holder") == null and index("lock-waiter") == null'
+wait "$holder" "$waiter"
 
 CONN=$(conn "$SCRATCH_DB")
 call database_operation '{"operation": "truncate"}'
