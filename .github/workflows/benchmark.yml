@@ -1,0 +1,220 @@
+# Runs the opt-in plugin benchmark (tests/bench.rs, docs/benchmark.md) on
+# GitHub-hosted Linux, Windows and macOS, comparing two revisions on the same
+# runner. Shared runners are noisy for latency, so it reports and never
+# gates: it runs on demand for the chosen OSes, and on release PRs, on every
+# OS, to compare the release with the one before it.
+name: Benchmark
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      before:
+        description: Revision to measure first (branch, tag or SHA; empty = latest release tag)
+        default: main
+        required: false
+      after:
+        description: Revision to compare against it (defaults to the branch this is run from)
+        default: ""
+        required: false
+      samples:
+        description: Samples per mode in each of the two interleaved runs
+        type: number
+        default: 9
+      linux:
+        description: Benchmark on Linux (x86-64)
+        type: boolean
+        default: true
+      windows:
+        description: Benchmark on Windows (x86-64)
+        type: boolean
+        default: true
+      macos:
+        description: Benchmark on macOS (arm64)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Decides whether this run benchmarks and on which OSes. The matrix job
+  # below has no `name:`: GitHub lists a job that never starts under its
+  # unexpanded name, so an expression there would show up raw. Without one,
+  # a skipped run reads plain "benchmark".
+  release-pr:
+    name: Release PR or manual run
+    # On a PR, only a release PR: branch `chore/release-*` or `release/*`,
+    # or a `chore: release` title (both branch styles have been used).
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || startsWith(github.head_ref, 'chore/release')
+      || startsWith(github.head_ref, 'release/')
+      || startsWith(github.event.pull_request.title, 'chore: release')
+    runs-on: ubuntu-latest
+    outputs:
+      os: ${{ steps.os.outputs.list }}
+    steps:
+      # A release PR benchmarks every OS; a manual run, the ones ticked.
+      - id: os
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.head_ref || github.ref_name }}
+          LINUX: ${{ inputs.linux }}
+          WINDOWS: ${{ inputs.windows }}
+          MACOS: ${{ inputs.macos }}
+        run: |
+          list=()
+          if [ "$EVENT" != workflow_dispatch ] || [ "$LINUX" = true ]; then list+=('"linux-x64"'); fi
+          if [ "$EVENT" != workflow_dispatch ] || [ "$WINDOWS" = true ]; then list+=('"win-x64"'); fi
+          if [ "$EVENT" != workflow_dispatch ] || [ "$MACOS" = true ]; then list+=('"macos-arm64"'); fi
+          if [ ${#list[@]} -eq 0 ]; then
+            echo "::error::No OS selected; tick at least one of linux, windows, macos."
+            exit 1
+          fi
+          json="[$(IFS=,; echo "${list[*]}")]"
+          echo "Benchmarking $EVENT on $REF: $json"
+          echo "list=$json" >> "$GITHUB_OUTPUT"
+
+  benchmark:
+    needs: release-pr
+    # Only `os` in the matrix, so GitHub names the jobs "benchmark (linux-x64)"
+    # and so on; the runner and the .exe suffix follow from it.
+    runs-on: >-
+      ${{ matrix.os == 'win-x64' && 'windows-latest'
+      || matrix.os == 'macos-arm64' && 'macos-latest'
+      || 'ubuntu-latest' }}
+    timeout-minutes: 90
+    # GitHub's macOS arm64 runners are often busy, and a job that never gets
+    # one is cancelled after ~15 minutes. A macOS failure shows on its own
+    # job but doesn't fail the run, so Linux and Windows decide the result.
+    continue-on-error: ${{ matrix.os == 'macos-arm64' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.release-pr.outputs.os) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PGHOST: 127.0.0.1
+      PGUSER: postgres
+      PGDATABASE: testdb
+      BENCH_SAMPLES: ${{ inputs.samples || 9 }}
+    steps:
+      # A release PR is measured against the latest release tag; on demand,
+      # against the `before` input.
+      - uses: actions/checkout@v7
+        with:
+          path: after
+          ref: ${{ inputs.after || github.event.pull_request.head.sha || github.ref }}
+          fetch-depth: 0
+
+      - name: Pick the baseline
+        id: baseline
+        env:
+          BEFORE: ${{ inputs.before }}
+        run: |
+          if [ -n "$BEFORE" ]; then
+            ref="$BEFORE"
+          else
+            # Newest by date: a version sort ranks v1.0.0 below v1.0.0-rc.N.
+            ref=$(git -C after for-each-ref --sort=-creatordate --count=1 \
+              --format='%(refname:short)' 'refs/tags/v*')
+          fi
+          echo "Baseline: $ref"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.baseline.outputs.ref }}
+          path: before
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Linux: the same postgres:16 image the live CI job uses. Windows
+      # runners can't run Linux service containers, so use the PostgreSQL the
+      # image ships (stopped and disabled by default, password `root`). macOS
+      # runners have neither Docker nor PostgreSQL, so install 16 from
+      # Homebrew. The report header records each run's server version.
+      - name: Start PostgreSQL (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          docker run -d --name bench-pg -p 54320:5432 \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=password \
+            -e POSTGRES_DB=testdb postgres:16
+          for _ in $(seq 1 30); do
+            docker exec bench-pg pg_isready -U postgres && break
+            sleep 2
+          done
+          echo "PGPORT=54320" >> "$GITHUB_ENV"
+          echo "PGPASSWORD=password" >> "$GITHUB_ENV"
+
+      - name: Start PostgreSQL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-Service postgresql-x64-17 -StartupType Manual
+          Start-Service postgresql-x64-17
+          $env:PGPASSWORD = "root"
+          & "$env:PGBIN\createdb.exe" -h 127.0.0.1 -U postgres testdb
+          "PGPORT=5432" >> $env:GITHUB_ENV
+          "PGPASSWORD=root" >> $env:GITHUB_ENV
+
+      # Homebrew's initdb makes the runner's user the superuser with trust
+      # auth over localhost, so add the `postgres` role the harness logs in as.
+      - name: Start PostgreSQL (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        run: |
+          brew install --quiet postgresql@16
+          PGBIN="$(brew --prefix postgresql@16)/bin"
+          brew services start postgresql@16
+          for _ in $(seq 1 30); do
+            "$PGBIN/pg_isready" -h 127.0.0.1 -p 5432 && break
+            sleep 2
+          done
+          # As the runner's own superuser: the job's PGUSER=postgres
+          # doesn't exist until this creates it.
+          "$PGBIN/createuser" -h 127.0.0.1 -U "$USER" -s postgres
+          "$PGBIN/psql" -h 127.0.0.1 -U "$USER" -d postgres \
+            -c "ALTER ROLE postgres PASSWORD 'password'"
+          "$PGBIN/createdb" -h 127.0.0.1 -U "$USER" -O postgres testdb
+          echo "PGPORT=5432" >> "$GITHUB_ENV"
+          echo "PGPASSWORD=password" >> "$GITHUB_ENV"
+
+      - name: Build both revisions
+        run: |
+          cargo build --release --locked --manifest-path before/Cargo.toml
+          cargo build --release --locked --manifest-path after/Cargo.toml
+
+      # The harness is the "after" revision's tests/bench.rs, so both binaries
+      # are measured by the same code. Interleaved (before, after, before,
+      # after) so a slow stretch on the runner hits both sides.
+      - name: Run the benchmark
+        env:
+          WS: ${{ github.workspace }}
+          EXE: ${{ matrix.os == 'win-x64' && '.exe' || '' }}
+          OS_LABEL: ${{ matrix.os }}
+        run: |
+          mkdir -p reports
+          n=0
+          for side in before after before after; do
+            n=$((n + 1))
+            POSTGRES_PLUGIN_BIN="$WS/$side/target/release/postgresql-plugin$EXE" \
+              BENCH_REPORT="$WS/reports/$OS_LABEL-$n-$side.md" \
+              cargo test --release --locked --manifest-path after/Cargo.toml \
+                --test bench -- --ignored --nocapture
+          done
+          for f in reports/*.md; do
+            { echo "### $(basename "$f" .md)"; echo; sed 1d "$f"; echo; } >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: benchmark-${{ matrix.os }}
+          path: reports/
+          if-no-files-found: ignore

@@ -8,7 +8,6 @@ use tokio_postgres::types::{ToSql, Type};
 use crate::cancel;
 use crate::client;
 use crate::column_origins::{self, ColumnOrigin};
-use crate::extract::extract_value;
 use crate::handlers::read_only::Discard;
 use crate::models::{inner_params, ConnectionParams};
 use crate::rpc::{error_response, object, ok_response};
@@ -16,6 +15,8 @@ use crate::session;
 use crate::utils::identifiers::quote_identifier;
 
 pub async fn execute_query(id: Value, params: &Value) -> Value {
+    // This reply carries one result, so its rows may stream (#259).
+    crate::stream::enable();
     let conn_params = ConnectionParams::from_value(inner_params(params));
     let query = params.get("query").and_then(Value::as_str).unwrap_or("");
     let limit = params
@@ -2009,7 +2010,12 @@ pub(crate) async fn exec_query_on_client(
         };
 
         return QueryOutcome {
-            result: Ok(result_set(columns, Vec::new(), false, pagination)),
+            result: Ok(result_set(
+                columns,
+                Value::Array(Vec::new()),
+                false,
+                pagination,
+            )),
             txn_aborted: false,
             origins,
         };
@@ -2035,16 +2041,25 @@ pub(crate) async fn exec_query_on_client(
         _ => &rows[..],
     };
 
-    // Extract row values
-    let json_rows: Vec<Value> = result_rows
-        .iter()
-        .map(|row| {
-            let values: Vec<Value> = (0..row.columns().len())
-                .map(|i| extract_value(row, i))
-                .collect();
-            Value::Array(values)
-        })
-        .collect();
+    let origins = if wants_origins {
+        column_origins::origins_of(rows[0].columns())
+    } else {
+        Vec::new()
+    };
+
+    // A result with no limit keeps its decoded rows for the worker to encode
+    // as it writes the reply, instead of building them into the tree here
+    // (#259). Paged and capped results encode now: they're small, and
+    // truncating needs the slice above. With no limit, `cap` is `None`, so
+    // `result_rows` is all of `rows`.
+    let json_rows = if limit.is_none() {
+        match crate::stream::defer(rows) {
+            Ok(placeholder) => placeholder,
+            Err(rows) => Value::Array(rows.iter().map(crate::stream::row_value).collect()),
+        }
+    } else {
+        Value::Array(result_rows.iter().map(crate::stream::row_value).collect())
+    };
 
     let pagination = if is_paginated {
         Some(json!({
@@ -2057,12 +2072,6 @@ pub(crate) async fn exec_query_on_client(
         None
     };
 
-    let origins = if wants_origins {
-        column_origins::origins_of(rows[0].columns())
-    } else {
-        Vec::new()
-    };
-
     QueryOutcome {
         result: Ok(result_set(columns, json_rows, truncated, pagination)),
         txn_aborted: false,
@@ -2071,16 +2080,17 @@ pub(crate) async fn exec_query_on_client(
 }
 
 /// A result-set reply, built by moving `rows` in rather than letting
-/// `json!` copy it (#252).
+/// `json!` copy it (#252). `rows` is the rows array, or the placeholder a
+/// deferred result streams in place of (see [`crate::stream`]).
 fn result_set(
     columns: Vec<String>,
-    rows: Vec<Value>,
+    rows: Value,
     truncated: bool,
     pagination: Option<Value>,
 ) -> Value {
     object([
         ("columns", columns.into()),
-        ("rows", Value::Array(rows)),
+        ("rows", rows),
         ("affected_rows", 0.into()),
         ("truncated", truncated.into()),
         ("pagination", pagination.unwrap_or(Value::Null)),

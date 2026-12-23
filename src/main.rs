@@ -48,11 +48,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::time::{interval, Instant};
 
 use postgresql_plugin::rpc::{peek_method, peek_session_id};
+use postgresql_plugin::stream::{self, Prepared, Reply};
 use postgresql_plugin::turns::{self, Turn};
 
 /// A line read from stdin, with its session's turn when it carries a
@@ -154,7 +155,7 @@ async fn main() {
     let (cancel_tx, cancel_rx) = mpsc::channel::<Request>(CANCEL_QUEUE_CAPACITY);
     let cancel_rx = Arc::new(Mutex::new(cancel_rx));
 
-    let (resp_tx, resp_rx) = mpsc::unbounded_channel::<String>();
+    let (resp_tx, resp_rx) = mpsc::unbounded_channel::<Reply>();
     let mut writer_handle = tokio::spawn(run_writer(resp_rx));
 
     // General lane: the original 4 workers.
@@ -329,7 +330,7 @@ async fn run_reader(
 /// gap is left as a documented pre-existing limit (matching the builtin).
 async fn run_worker(
     req_rx: Arc<Mutex<mpsc::Receiver<Request>>>,
-    resp_tx: mpsc::UnboundedSender<String>,
+    resp_tx: mpsc::UnboundedSender<Reply>,
 ) {
     loop {
         let request = {
@@ -343,35 +344,32 @@ async fn run_worker(
             turn.wait().await;
         }
 
-        // `handle_line` returns `None` for a JSON-RPC notification (a request
-        // with no top-level `id` field, e.g. the host's `cancel` notification
-        // on a plugin-call timeout, #126). A notification gets no response
-        // per JSON-RPC convention, and writing one would corrupt the protocol
+        // `handle` returns `None` for a JSON-RPC notification (a request with
+        // no top-level `id` field, e.g. the host's `cancel` notification on a
+        // plugin-call timeout, #126). A notification gets no response per
+        // JSON-RPC convention, and writing one would corrupt the protocol
         // stream — so only forward a `Some` response to the writer.
-        if let Some(response) = postgresql_plugin::rpc::handle_line(&line).await {
-            let body = match serde_json::to_string(&response) {
-                Ok(s) => s,
-                Err(err) => format!(
-                    "{{\"jsonrpc\":\"2.0\",\"error\":{{\"code\":-32603,\"message\":\"serialization failed: {err}\"}},\"id\":null}}"
-                ),
-            };
-
-            if resp_tx.send(body).is_err() {
-                break;
+        let sent = match stream::handle(&line).await {
+            None => true,
+            Some(Prepared::Line(body)) => resp_tx.send(Reply::Line(body)).is_ok(),
+            // A large result's rows are encoded here, in this worker, as the
+            // writer drains them (#259), so the shutdown drain below bounds
+            // and aborts the encoding like any other part of the request.
+            Some(Prepared::Streamed(parts)) => {
+                let (tx, rx) = mpsc::channel(stream::CHUNK_QUEUE);
+                resp_tx.send(Reply::Streamed(rx)).is_ok() && stream::send(parts, tx).await
             }
+        };
+        if !sent {
+            break;
         }
     }
 }
 
-async fn run_writer(mut resp_rx: mpsc::UnboundedReceiver<String>) {
-    let mut stdout = tokio::io::stdout();
-    while let Some(mut body) = resp_rx.recv().await {
-        body.push('\n');
-        if stdout.write_all(body.as_bytes()).await.is_err() {
-            break;
-        }
-        let _ = stdout.flush().await;
-    }
+/// See [`stream::run_writer`]: replies go out one whole line at a time,
+/// finished lines ahead of streamed ones that haven't started yet (#259).
+async fn run_writer(resp_rx: mpsc::UnboundedReceiver<Reply>) {
+    stream::run_writer(resp_rx, tokio::io::stdout()).await;
 }
 
 #[cfg(test)]
