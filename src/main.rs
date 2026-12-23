@@ -236,13 +236,25 @@ async fn run_pool_cleanup(mut shutdown_rx: watch::Receiver<bool>) {
 }
 
 /// Classify a line's method into a lane. `cancel` → cancel lane; the
-/// lifecycle methods (`ping`/`test_connection`/`initialize`/`shutdown`) →
-/// lifecycle lane; everything else (and unparseable lines, which `handle_line`
-/// will surface as `-32700`/`-32600`) → general lane.
+/// lifecycle and server-session methods (`ping`/`test_connection`/`initialize`/
+/// `shutdown` and `list_server_sessions`/`cancel_server_session`/
+/// `terminate_server_session`/`list_server_session_waits`) → lifecycle lane so
+/// session inspection and termination stay responsive even when all general
+/// workers are blocked on row locks; everything else (and unparseable lines,
+/// which `handle_line` will surface as `-32700`/`-32600`) → general lane.
 fn lane_for(method: Option<&str>) -> Lane {
     match method {
         Some("cancel") => Lane::Cancel,
-        Some("ping" | "test_connection" | "initialize" | "shutdown") => Lane::Lifecycle,
+        Some(
+            "ping"
+            | "test_connection"
+            | "initialize"
+            | "shutdown"
+            | "list_server_sessions"
+            | "cancel_server_session"
+            | "terminate_server_session"
+            | "list_server_session_waits",
+        ) => Lane::Lifecycle,
         _ => Lane::General,
     }
 }
@@ -381,6 +393,10 @@ mod tests {
         assert_eq!(lane_for(Some("test_connection")), Lane::Lifecycle);
         assert_eq!(lane_for(Some("initialize")), Lane::Lifecycle);
         assert_eq!(lane_for(Some("shutdown")), Lane::Lifecycle);
+        assert_eq!(lane_for(Some("list_server_sessions")), Lane::Lifecycle);
+        assert_eq!(lane_for(Some("cancel_server_session")), Lane::Lifecycle);
+        assert_eq!(lane_for(Some("terminate_server_session")), Lane::Lifecycle);
+        assert_eq!(lane_for(Some("list_server_session_waits")), Lane::Lifecycle);
     }
 
     #[test]
