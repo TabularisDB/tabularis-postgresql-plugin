@@ -46,14 +46,24 @@ SELECT
     query::text AS query
 FROM pg_stat_activity
 WHERE pid <> pg_backend_pid()
-  AND backend_type = 'client backend'
+  AND (
+    backend_type = 'client backend'
+    -- A background backend that blocks a lock waiter (#262), such as an
+    -- autovacuum worker, so the blocking chain ends at a listed session.
+    OR pid IN (
+        SELECT unnest(pg_blocking_pids(w.pid))
+        FROM pg_stat_activity AS w
+        WHERE w.wait_event_type = 'Lock'
+    )
+  )
 ORDER BY duration_ms DESC NULLS LAST, pid ASC
 "#;
 
 /// Session listing for PostgreSQL 9.6, which has the wait-event columns but
-/// no `backend_type` (#263). Every 9.6 backend in `pg_stat_activity` is a
-/// client backend, so `command` is the same constant PostgreSQL 10+ reports
-/// for one: the Command column means the same thing on every version.
+/// no `backend_type` (#263). `command` is what PostgreSQL 10+ would report:
+/// `pg_stat_activity` here holds client backends and autovacuum workers, which
+/// only their query text tells apart (#262), so the Command column means the
+/// same thing on every version.
 pub(crate) const PG_96_SESSIONS_SQL: &str = r#"
 SELECT
     pid::text AS id,
@@ -68,7 +78,8 @@ SELECT
         ELSE NULL
     END AS host,
     datname::text AS database_name,
-    'client backend'::text AS command,
+    CASE WHEN query LIKE 'autovacuum:%' THEN 'autovacuum worker' ELSE 'client backend' END::text
+        AS command,
     state::text AS state,
     wait_event_type::text AS wait_event_type,
     wait_event::text AS wait_event,
@@ -106,7 +117,8 @@ SELECT
         ELSE NULL
     END AS host,
     datname::text AS database_name,
-    'client backend'::text AS command,
+    CASE WHEN query LIKE 'autovacuum:%' THEN 'autovacuum worker' ELSE 'client backend' END::text
+        AS command,
     state::text AS state,
     CASE WHEN waiting THEN 'Lock' END::text AS wait_event_type,
     NULL::text AS wait_event,

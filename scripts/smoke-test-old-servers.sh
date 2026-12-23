@@ -5,7 +5,8 @@
 # `pg_attribute.attidentity` (10), `pg_class.relispartition` (10),
 # `pg_constraint.conparentid` (11) and `pg_attribute.attgenerated` (12).
 # `list_server_sessions` picks its query by version too (#263): 9.5 has only
-# `waiting`, 9.6 adds the wait events, 10 adds `backend_type`.
+# `waiting`, 9.6 adds the wait events, 10 adds `backend_type`. It must list
+# a background backend that blocks a lock waiter (#262).
 #
 # The live test suites cannot run here as they are: their fixtures use syntax
 # newer than these servers (procedures, `xid8`, `DROP DATABASE ... WITH
@@ -82,6 +83,48 @@ call list_server_sessions '{}' \
    | length == 1 and (.[0].state | startswith("active (Lock")) and .[0].command == "client backend"'
 call list_server_sessions '{}' 'map(.command) | index("lock-holder") == null and index("lock-waiter") == null'
 wait "$holder" "$waiter"
+
+# A background blocker (#262): an autovacuum worker holds a lock a client
+# waits on. The session list must show the worker, so the blocking chain
+# ends at a listed session. The table's cost settings make the vacuum crawl,
+# and the waiter's deadlock_timeout keeps it from cancelling the worker.
+psql -v ON_ERROR_STOP=1 -q -d "$PGDATABASE" <<'SQL'
+ALTER SYSTEM SET autovacuum_naptime = 1;
+SELECT pg_reload_conf();
+CREATE TABLE old_compat.vacuumed (id int, pad text) WITH (
+  autovacuum_vacuum_threshold = 1, autovacuum_vacuum_scale_factor = 0,
+  autovacuum_vacuum_cost_delay = 100, autovacuum_vacuum_cost_limit = 1);
+INSERT INTO old_compat.vacuumed SELECT g, repeat('x', 200) FROM generate_series(1, 10000) g;
+DELETE FROM old_compat.vacuumed;
+SQL
+worker=
+for _ in $(seq 1 30); do
+  worker=$(psql -tA -d "$PGDATABASE" -c \
+    "SELECT pid FROM pg_stat_activity WHERE query LIKE 'autovacuum:%old_compat.vacuumed%'")
+  [ -n "$worker" ] && break
+  sleep 1
+done
+if [ -z "$worker" ]; then
+  echo "FAIL no autovacuum worker started on old_compat.vacuumed"
+  failed=1
+else
+  PGAPPNAME=vacuum-waiter psql -q -d "$PGDATABASE" -c \
+    "SET deadlock_timeout = '60s'; SET lock_timeout = '20s'; LOCK TABLE old_compat.vacuumed" \
+    >/dev/null 2>&1 &
+  waiter=$!
+  sleep 2
+  call list_server_sessions '{}' \
+    "map(select(.id == \"$worker\")) | length == 1 and .[0].command == \"autovacuum worker\""
+  # 9.5 has no pg_blocking_pids, so no waits to check.
+  if [ "$(psql -tA -d "$PGDATABASE" -c "SHOW server_version_num")" -ge 90600 ]; then
+    call list_server_session_waits '{}' \
+      ".waits | map(select(.blocking_session_id == \"$worker\")) | length == 1"
+  fi
+  psql -q -d "$PGDATABASE" -c \
+    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'vacuum-waiter'" >/dev/null
+  wait "$waiter" || true
+fi
+psql -q -d "$PGDATABASE" -c "ALTER SYSTEM RESET autovacuum_naptime" -c "SELECT pg_reload_conf()" >/dev/null
 
 CONN=$(conn "$SCRATCH_DB")
 call database_operation '{"operation": "truncate"}'
