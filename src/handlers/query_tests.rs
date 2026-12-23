@@ -1007,7 +1007,7 @@ fn tab_session_reads_the_manual_commit_flag() {
 /// replaced, for every shape of `rows` and `pagination`.
 #[test]
 fn result_set_serializes_like_the_json_macro_it_replaced() {
-    use serde_json::json;
+    use serde_json::{json, Value};
     let rows = vec![
         json!([1, null, "x\"y\\z é", 1.5, -9_007_199_254_740_993_i64]),
         json!([2, {"a": [1, {"b": null}]}, "", 0.0, 0]),
@@ -1027,8 +1027,13 @@ fn result_set_serializes_like_the_json_macro_it_replaced() {
             "pagination": pagination,
         });
         assert_eq!(
-            serde_json::to_string(&super::result_set(columns, rows, truncated, pagination))
-                .unwrap(),
+            serde_json::to_string(&super::result_set(
+                columns,
+                Value::Array(rows),
+                truncated,
+                pagination
+            ))
+            .unwrap(),
             serde_json::to_string(&expected).unwrap()
         );
     }
