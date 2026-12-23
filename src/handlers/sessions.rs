@@ -50,9 +50,11 @@ WHERE pid <> pg_backend_pid()
 ORDER BY duration_ms DESC NULLS LAST, pid ASC
 "#;
 
-/// Fallback session listing for PostgreSQL 9.5/9.6 where `backend_type` and
-/// `wait_event` columns may not exist.
-pub(crate) const PG_LEGACY_SESSIONS_SQL: &str = r#"
+/// Session listing for PostgreSQL 9.6, which has the wait-event columns but
+/// no `backend_type` (#263). Every 9.6 backend in `pg_stat_activity` is a
+/// client backend, so `command` is the same constant PostgreSQL 10+ reports
+/// for one: the Command column means the same thing on every version.
+pub(crate) const PG_96_SESSIONS_SQL: &str = r#"
 SELECT
     pid::text AS id,
     COALESCE(usename::text, '') AS user_name,
@@ -66,9 +68,47 @@ SELECT
         ELSE NULL
     END AS host,
     datname::text AS database_name,
-    NULLIF(application_name::text, '') AS command,
+    'client backend'::text AS command,
     state::text AS state,
-    NULL::text AS wait_event_type,
+    wait_event_type::text AS wait_event_type,
+    wait_event::text AS wait_event,
+    CASE
+        WHEN state = 'active' AND query_start IS NOT NULL
+            THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - query_start)) * 1000))::bigint
+        WHEN state LIKE 'idle in transaction%' AND xact_start IS NOT NULL
+            THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - xact_start)) * 1000))::bigint
+        WHEN state_change IS NOT NULL
+            THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - state_change)) * 1000))::bigint
+        ELSE NULL
+    END AS duration_ms,
+    query::text AS query
+FROM pg_stat_activity
+WHERE pid <> pg_backend_pid()
+ORDER BY duration_ms DESC NULLS LAST, pid ASC
+"#;
+
+/// Session listing for PostgreSQL 9.5, which has neither the wait-event
+/// columns nor `backend_type`, only a `waiting` flag that is true while the
+/// backend waits for a lock. A waiting backend reports `Lock` as its wait
+/// event type, so its state still reads `active (Lock)`. `command` as in
+/// [`PG_96_SESSIONS_SQL`].
+pub(crate) const PG_95_SESSIONS_SQL: &str = r#"
+SELECT
+    pid::text AS id,
+    COALESCE(usename::text, '') AS user_name,
+    CASE
+        WHEN client_addr IS NOT NULL AND client_port IS NOT NULL
+            THEN host(client_addr) || ':' || client_port::text
+        WHEN client_addr IS NOT NULL
+            THEN host(client_addr)
+        WHEN client_hostname IS NOT NULL
+            THEN client_hostname
+        ELSE NULL
+    END AS host,
+    datname::text AS database_name,
+    'client backend'::text AS command,
+    state::text AS state,
+    CASE WHEN waiting THEN 'Lock' END::text AS wait_event_type,
     NULL::text AS wait_event,
     CASE
         WHEN state = 'active' AND query_start IS NOT NULL
@@ -84,6 +124,11 @@ FROM pg_stat_activity
 WHERE pid <> pg_backend_pid()
 ORDER BY duration_ms DESC NULLS LAST, pid ASC
 "#;
+
+/// The session queries to try, newest first. A server that lacks a column
+/// the newer query needs fails it with `42703`, and the next one runs.
+pub(crate) const SESSIONS_SQL_BY_VERSION: [&str; 3] =
+    [PG_SESSIONS_SQL, PG_96_SESSIONS_SQL, PG_95_SESSIONS_SQL];
 
 /// Lock-wait edges via `pg_blocking_pids(pid)` (PostgreSQL 9.6+).
 /// Filters to `wait_event_type = 'Lock'` first so `pg_blocking_pids` does not
@@ -325,24 +370,23 @@ pub async fn list_server_sessions(id: Value, params: &Value) -> Value {
         Err(e) => return error_response(id, -32602, &e),
     };
 
-    let rows =
-        match client::oneshot_query_rows_with_sqlstate(&conn_params, PG_SESSIONS_SQL, &[]).await {
-            Ok(rows) => rows,
-            Err((Some(ref state), _)) if state == "42703" => {
-                // PostgreSQL < 10 lacks backend_type / wait_event columns.
-                match client::oneshot_query_rows_with_sqlstate(
-                    &conn_params,
-                    PG_LEGACY_SESSIONS_SQL,
-                    &[],
-                )
-                .await
-                {
-                    Ok(rows) => rows,
-                    Err((_, msg)) => return error_response(id, -32000, &msg),
-                }
+    // Newest query first; a missing column (`42703`) means an older server,
+    // so fall back to the next. Any other error is the answer.
+    let mut rows = None;
+    for (n, sql) in SESSIONS_SQL_BY_VERSION.iter().enumerate() {
+        match client::oneshot_query_rows_with_sqlstate(&conn_params, sql, &[]).await {
+            Ok(found) => {
+                rows = Some(found);
+                break;
             }
+            Err((Some(ref state), _))
+                if state == "42703" && n + 1 < SESSIONS_SQL_BY_VERSION.len() => {}
             Err((_, msg)) => return error_response(id, -32000, &msg),
-        };
+        }
+    }
+    let Some(rows) = rows else {
+        return error_response(id, -32000, "No session query matched this server");
+    };
 
     let own_pids = client::own_backend_pids(&conn_params);
     let sessions = map_session_rows(rows, &own_pids);

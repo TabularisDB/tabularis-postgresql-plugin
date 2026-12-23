@@ -4,8 +4,8 @@ use crate::models::{BlockingWaitsStatus, ServerSessionWait};
 
 use super::{
     build_server_session, classify_pg_wait_error, finalize_waits, format_session_state,
-    non_empty_opt, normalize_pg_query, parse_pg_pid, waits_result_from_pairs,
-    PG_BLOCKING_WAITS_SQL, PG_LEGACY_SESSIONS_SQL, PG_SESSIONS_SQL,
+    non_empty_opt, normalize_pg_query, parse_pg_pid, waits_result_from_pairs, PG_95_SESSIONS_SQL,
+    PG_96_SESSIONS_SQL, PG_BLOCKING_WAITS_SQL, PG_SESSIONS_SQL, SESSIONS_SQL_BY_VERSION,
 };
 
 #[test]
@@ -202,9 +202,59 @@ fn session_and_wait_queries_exclude_observer_backend() {
     assert!(PG_SESSIONS_SQL.contains("pid <> pg_backend_pid()"));
     assert!(PG_SESSIONS_SQL.contains("backend_type = 'client backend'"));
     assert!(PG_SESSIONS_SQL.contains("state_change"));
-    assert!(PG_LEGACY_SESSIONS_SQL.contains("pid <> pg_backend_pid()"));
-    assert!(PG_LEGACY_SESSIONS_SQL.contains("state_change"));
+    for legacy in [PG_96_SESSIONS_SQL, PG_95_SESSIONS_SQL] {
+        assert!(legacy.contains("pid <> pg_backend_pid()"));
+        assert!(legacy.contains("state_change"));
+    }
     assert!(PG_BLOCKING_WAITS_SQL.contains("a.pid <> pg_backend_pid()"));
     assert!(PG_BLOCKING_WAITS_SQL.contains("a.wait_event_type = 'Lock'"));
     assert!(PG_BLOCKING_WAITS_SQL.contains("blocker_pid <> pg_backend_pid()"));
+}
+
+/// #263: every version's query must fill the Command column the same way
+/// (PostgreSQL 10+'s `backend_type`, or that constant where the column is
+/// missing), never with `application_name`.
+#[test]
+fn every_version_reports_command_the_same_way() {
+    assert!(PG_SESSIONS_SQL.contains("NULLIF(backend_type::text, '') AS command"));
+    for legacy in [PG_96_SESSIONS_SQL, PG_95_SESSIONS_SQL] {
+        assert!(legacy.contains("'client backend'::text AS command"));
+        assert!(!legacy.contains("application_name"));
+    }
+}
+
+/// #263: 9.6 reads its real wait events; 9.5, which only has `waiting`,
+/// reports a waiting backend as `Lock`.
+#[test]
+fn legacy_queries_report_wait_events() {
+    assert!(PG_96_SESSIONS_SQL.contains("wait_event_type::text AS wait_event_type"));
+    assert!(PG_96_SESSIONS_SQL.contains("wait_event::text AS wait_event"));
+    assert!(
+        PG_95_SESSIONS_SQL.contains("CASE WHEN waiting THEN 'Lock' END::text AS wait_event_type")
+    );
+    assert!(!PG_95_SESSIONS_SQL.contains("wait_event_type::text AS"));
+}
+
+/// The fallback runs newest first: a column a newer query needs is missing
+/// on an older server, which fails it with `42703`.
+#[test]
+fn session_queries_fall_back_newest_first() {
+    assert_eq!(
+        SESSIONS_SQL_BY_VERSION,
+        [PG_SESSIONS_SQL, PG_96_SESSIONS_SQL, PG_95_SESSIONS_SQL]
+    );
+    assert!(PG_SESSIONS_SQL.contains("backend_type"));
+    assert!(!PG_96_SESSIONS_SQL.contains("backend_type ="));
+    assert!(PG_96_SESSIONS_SQL.contains("wait_event_type"));
+    assert!(!PG_95_SESSIONS_SQL.contains(" wait_event_type::text AS"));
+}
+
+/// A 9.5 lock wait formats the same way a 10+ one does, minus the event
+/// name 9.5 doesn't have.
+#[test]
+fn a_95_lock_wait_reads_active_lock() {
+    assert_eq!(
+        format_session_state(Some("active".into()), Some("Lock".into()), None),
+        Some("active (Lock)".into())
+    );
 }
