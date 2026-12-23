@@ -43,7 +43,7 @@ tokio-postgres = { path = "vendor/tokio-postgres" }
 libc = "0.2"
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.101", features = ["Win32_System_ProcessStatus", "Win32_System_SystemInformation"] }
 
 [profile.release]
 lto = true
