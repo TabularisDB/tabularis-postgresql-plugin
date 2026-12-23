@@ -1,11 +1,8 @@
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/TabularisDB/tabularis/main/.github/assets/banner-dark.png" />
-    <img src="https://raw.githubusercontent.com/TabularisDB/tabularis/main/.github/assets/banner-light.png" alt="tabularis — the database client your AI agent can actually use" width="600" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/TabularisDB/tabularis-postgresql-plugin/main/assets/tabularis-banner-dark.png" />
+    <img src="https://raw.githubusercontent.com/TabularisDB/tabularis-postgresql-plugin/main/assets/tabularis-banner-light.png" alt="tabularis — the database client your AI agent can actually use" width="600" />
   </picture>
-
-  <br/>
-
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/TabularisDB/tabularis-postgresql-plugin/main/assets/postgres-banner-dark.png" />
     <img src="https://raw.githubusercontent.com/TabularisDB/tabularis-postgresql-plugin/main/assets/postgres-banner-light.png" alt="Native PostgreSQL support" width="600" />
@@ -25,15 +22,28 @@
 A [PostgreSQL](https://www.postgresql.org/) plugin for [Tabularis](https://github.com/TabularisDB/tabularis),
 the open-source database client.
 
-This plugin connects Tabularis to PostgreSQL via a standalone Rust binary speaking
-JSON-RPC 2.0 over stdio, replacing what was originally a built-in driver compiled
-directly into the Tabularis application. It is byte-for-byte behaviorally
-identical to that built-in driver, proven by an 82-test parity suite that runs
-both drivers against the same live database and compares every response.
+This plugin is Tabularis's PostgreSQL driver: a standalone Rust binary that
+Tabularis runs and talks to in JSON-RPC 2.0 over stdio. It began as an
+extraction of the driver that was built into Tabularis. **Tabularis v0.36.0
+removed that built-in driver** and migrates saved `postgres` connections to this
+plugin. Development continues here, and the plugin has since added server
+sessions and blocking chains, user management, manual commit, protected
+read-only queries, lossless table copy, result column sources and streamed
+large results.
 
 > **Requires Tabularis v0.20.0 or later.** This plugin relies on the plugin
 > runtime introduced in that release; it will not load on earlier versions of
-> [Tabularis](https://github.com/TabularisDB/tabularis).
+> [Tabularis](https://github.com/TabularisDB/tabularis). Some features need a
+> newer host, which only then sends the calls they use:
+>
+> | Feature | Tabularis |
+> | --- | --- |
+> | [Protected read-only queries](#protected-read-only-queries), table copy | v0.33.0 |
+> | Server sessions, user management, [result column sources](#result-column-sources) | v0.36.0 |
+> | Blocking chains in Server Sessions, [manual commit](#manual-commit) | v0.38.0 |
+
+Supports PostgreSQL 9.5 and later. CI runs the version-dependent calls against
+9.5, 9.6, 10, 11 and 12, and the full live suite against 16.
 
 ## Table of Contents
 
@@ -51,6 +61,9 @@ both drivers against the same live database and compares every response.
   - [Result column sources](#result-column-sources)
   - [Protected read-only queries](#protected-read-only-queries)
   - [Manual commit](#manual-commit)
+  - [Server sessions](#server-sessions)
+  - [User management](#user-management)
+  - [Table copy](#table-copy)
 - [Building from Source](#building-from-source)
 - [Development](#development)
 - [Changelog](#changelog)
@@ -68,7 +81,9 @@ both drivers against the same live database and compares every response.
   foreign keys (including cross-schema).
 - **Query Execution** — Arbitrary SQL with pagination, `EXPLAIN`/`EXPLAIN ANALYZE`,
   and multi-statement batches that share a single connection (so `BEGIN`/`COMMIT`,
-  temp tables, and `SET` survive across statements).
+  temp tables, and `SET` survive across statements). A large result with no
+  limit is written to the host as it is encoded, instead of being built in
+  memory first (see [`docs/benchmark.md`](docs/benchmark.md)).
 - **Inline Editing** — Insert, update, and delete rows directly from the Tabularis
   data grid, with type-aware value binding (enum `CAST`, UUID, JSON/JSONB, arrays,
   temporal types, BLOB wire format).
@@ -78,8 +93,16 @@ both drivers against the same live database and compares every response.
 - **Column Comments** — The `column_comments` capability enables descriptions in
   Add/Modify Column. Comment edits generate `COMMENT ON COLUMN`; clearing a
   description removes it with `IS NULL`, without restating the column definition.
-- **View & Trigger Lifecycle** — Create/alter/drop views, create/drop triggers,
-  refresh materialized views.
+- **View, Routine & Trigger Lifecycle** — Create/alter/drop views, create/drop
+  triggers, refresh materialized views, routine templates and calls, and drops
+  of overloaded functions by their exact signature.
+- **Server Sessions** — List the server's sessions, cancel or terminate one, and
+  trace which session blocks which (see [Server sessions](#server-sessions)).
+- **User Management** — Roles, their attributes, and database, schema and table
+  privileges (see [User management](#user-management)).
+- **Whole-database operations, SQL import and table copy** — Empty, truncate or
+  drop a database, import a `.sql` file in one transaction, and copy tables
+  losslessly.
 - **BLOB Support** — Export a `bytea` column to a file or preview it as a
   MIME-sniffed data URL.
 - **Cross-platform** — Pre-built binaries for Linux (x86_64/aarch64), macOS
@@ -111,6 +134,7 @@ both drivers against the same live database and compares every response.
 | `ssl_ca` | Path to a custom CA bundle PEM file. Required for `verify-ca` (platform roots aren't used for this mode); optional for `verify-full`, where it overrides the system trust store | No |
 | `ssl_cert` | Path to a client certificate PEM file, for servers requiring mutual TLS (e.g. Google Cloud SQL). Must be set together with `ssl_key` | No |
 | `ssl_key` | Path to the private key PEM file matching `ssl_cert`. Must be set together with `ssl_cert` | No |
+| `pooler_mode` | Set by the host to `transaction` for a connection through a transaction-mode pooler such as PgBouncer. The plugin then avoids named prepared statements and session-level state that would land on a backend other clients share | No |
 | `unix_socket_path` | Path to a Unix socket file (`/var/run/postgresql/.s.PGSQL.5432`) or its directory. When set, the plugin dials the socket instead of `host`/`port`, and TLS is forced off (a socket peer cannot negotiate it). The host strips this when a tunnel is active, so the tunnel owns the route | No |
 | `connection_string` | Full `postgres://user:pass@host:port/db` URL, as an alternative to the discrete fields above | No |
 | `startup_script` | SQL run on every new pooled connection (e.g. `SET search_path = ...`) before it's handed to a query. Not run for a read-only connection | No |
@@ -121,13 +145,20 @@ both drivers against the same live database and compares every response.
 | Category | Types |
 | --- | --- |
 | **Numeric** | SMALLINT, INTEGER, BIGINT, SERIAL, BIGSERIAL, REAL, DOUBLE PRECISION, NUMERIC, DECIMAL, MONEY |
-| **String** | CHAR, VARCHAR, TEXT |
-| **Date/Time** | DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL |
-| **Other** | BOOLEAN, UUID, INET, CIDR, MACADDR |
-| **JSON** | JSON, JSONB |
+| **String** | CHAR, VARCHAR, TEXT, NAME |
+| **Date/Time** | DATE, TIME, TIMETZ, TIMESTAMP, TIMESTAMPTZ, INTERVAL |
+| **Network & bits** | INET, CIDR, MACADDR, MACADDR8, BIT, VARBIT |
+| **Other** | BOOLEAN, UUID, XML, PG_LSN, OID and the `reg*` types, XID, XID8, CID, TID |
+| **JSON** | JSON, JSONB, JSONPATH |
 | **Binary** | BYTEA |
-| **Ranges** | INT4RANGE, INT8RANGE, NUMRANGE, TSRANGE, TSTZRANGE, DATERANGE |
-| **Arrays** | SMALLINT[], INTEGER[], BIGINT[], REAL[], DOUBLE PRECISION[], TEXT[], VARCHAR[], BOOLEAN[] |
+| **Geometric** | POINT, LINE, LSEG, BOX, PATH, POLYGON, CIRCLE |
+| **Full-text search** | TSVECTOR, TSQUERY |
+| **Ranges** | INT4RANGE, INT8RANGE, NUMRANGE, TSRANGE, TSTZRANGE, DATERANGE, and multiranges |
+| **User-defined** | Enums, domains, composites, hstore, pgvector |
+| **Arrays** | Arrays of any of the above |
+
+A type the plugin does not decode is read as its text form, or `null` when
+the server sends none.
 
 ## Installation
 
@@ -173,11 +204,16 @@ The plugin is a standalone Rust binary that communicates with Tabularis through
    / [`deadpool-postgres`](https://crates.io/crates/deadpool-postgres) and writes
    responses to `stdout`.
 
-Connection pools are cached in-process, keyed by
-`host:port:database:user:startup_script` plus every TLS param
-(`ssl_mode`/`ssl_ca`/`ssl_cert`/`ssl_key`), so repeated calls against the
-same target with identical connection settings reuse an existing pool
+Connection pools are cached in-process, keyed by every setting that changes how
+a connection is made: the target (host and port, a hash of the connection
+string, or the Unix socket), database, user, a hash of the password, the startup script, every TLS
+param (`ssl_mode`/`ssl_ca`/`ssl_cert`/`ssl_key`), `read_only` and
+`pooler_mode`. Repeated calls with identical settings reuse an existing pool
 instead of reconnecting.
+
+Requests are served concurrently by four general workers, with a separate lane
+for lifecycle, cancellation and session calls, so a `cancel` or the Server
+Sessions view still answers while every general worker is busy on a slow query.
 
 ## Supported Operations
 
@@ -206,6 +242,11 @@ instead of reconnecting.
 | `get_create_table_sql` / `get_add_column_sql` / `get_alter_column_sql` / `get_create_index_sql` / `get_create_foreign_key_sql` / `drop_index` / `drop_foreign_key` | DDL generation and execution |
 | `save_blob_to_file` / `fetch_blob_as_data_url` | BLOB (`bytea`) export and preview |
 | `import_database_sql` | Transactional SQL file import: the whole file runs in one transaction, all-or-nothing |
+| `database_operation` | Empty, truncate or drop the database (see [Whole-database operations](#whole-database-operations)) |
+| `get_schema_snapshot` / `get_all_columns_batch` / `get_all_foreign_keys_batch` | A schema's tables, columns and foreign keys in one call each, instead of one call per table |
+| `routine_create_template` / `build_routine_call_sql` / `drop_routine` | Routine management: a `CREATE` template, a call statement for a routine's parameters, and a drop by exact signature |
+| `list_server_sessions` / `cancel_server_session` / `terminate_server_session` / `list_server_session_waits` | Server sessions and blocking chains (see [Server sessions](#server-sessions)) |
+| `get_db_users` / `get_db_privilege_catalog` / `get_db_user_privileges` / `get_db_user_grants` / `create_db_user` / `drop_db_user` / `set_db_user_password` / `apply_db_user_privileges` | User management (see [User management](#user-management)) |
 
 ### Whole-database operations
 
@@ -401,6 +442,40 @@ Commit or Rollback (tabularis#1745).
 Requests without `manual_commit` behave as before, and a host that does not
 know the capability never sends it.
 
+### Server sessions
+
+The plugin declares `server_sessions` and `server_session_blocking_chains`.
+`list_server_sessions` reads `pg_stat_activity`, without the plugin's own
+observer connection, and marks Tabularis's own sessions. A session's state
+carries its wait event (`active (Lock:transactionid)`), and the Command column
+is the backend type. Client backends are listed, plus any background backend,
+such as an autovacuum worker, that blocks a waiting session, so every blocking
+chain ends at a listed session. Before PostgreSQL 10, which has no
+`backend_type`, the plugin reports the same values from the columns the server
+has.
+
+`cancel_server_session` and `terminate_server_session` call
+`pg_cancel_backend` and `pg_terminate_backend` for a validated PID.
+`list_server_session_waits` reports who blocks whom through
+`pg_blocking_pids()` (PostgreSQL 9.6+), and says so when the server is too old
+or the role lacks the privileges, rather than reporting no waits. A session
+blocked by a prepared transaction is noted in its message. Viewing other users'
+queries and signalling their sessions needs `pg_read_all_stats` and
+`pg_signal_backend` (or superuser).
+
+### User management
+
+The plugin declares `user_management`. `get_db_users` lists roles from
+`pg_roles` with their login and superuser flags, and falls back to the current
+user for a role that cannot read it. `get_db_user_privileges` reads role
+attributes and database, schema and table grants, and `get_db_user_grants`
+also reports what the host cannot edit (role memberships, column grants and
+default privileges) as SQL. `create_db_user`, `drop_db_user`,
+`set_db_user_password` and `apply_db_user_privileges` check every privilege
+against the allowed list for its scope and quote every identifier and literal.
+PostgreSQL has no host part in a role name, so the catalog reports
+`supports_host: false`. Read-only connections reject every change.
+
 ### Table copy
 
 `read_rows` (read) and `insert_records` (write) are the lossless copy path for
@@ -494,6 +569,7 @@ JSON text.
 ### Prerequisites
 
 - [Rust](https://www.rust-lang.org/tools/install) (edition 2021)
+- A C compiler: `aws-lc-rs`, the TLS crypto provider, builds its library from C
 - [`just`](https://github.com/casey/just) (optional, wraps the common cargo invocations)
 - A running PostgreSQL instance (for integration tests)
 
@@ -538,7 +614,9 @@ just fmt     # cargo fmt --all
 
 #### Live tests
 
-CI runs the live tests against one plain PostgreSQL on `127.0.0.1:54320`. The
+CI runs the live tests (`tests/live_db.rs` and `client_live_tests`) against one
+plain PostgreSQL 16 on `127.0.0.1:54320`, and
+`scripts/smoke-test-old-servers.sh` against PostgreSQL 9.5 to 12. The
 ones that need TLS, mutual TLS, PgBouncer (transaction and session mode) or a
 Unix socket live in `client_live_tests::podman` and are skipped there.
 `tests/podman/env.sh` starts what they need (podman containers named `ro-*`,
@@ -552,6 +630,12 @@ PG_PLUGIN_TEST_HOST=127.0.0.1 PG_PLUGIN_TEST_PORT=54320 \
   cargo test --lib client_live_tests -- --ignored --test-threads=1
 tests/podman/env.sh down
 ```
+
+#### Benchmark
+
+`tests/bench.rs` is an opt-in benchmark of the plugin over JSON-RPC, and the
+Benchmark workflow runs it on Linux, Windows and macOS for every release PR
+and on demand. See [`docs/benchmark.md`](docs/benchmark.md).
 
 ### Manual JSON-RPC test via shell
 
@@ -573,12 +657,10 @@ channel to target when suggesting the next version. There's no default —
 CI fails with a clear error if the label is missing, rather than guessing.
 
 **As of `1.0.0-rc.1`, new PRs should use `prerelease:rc`, not
-`prerelease:beta`.** This repo tracks a builtin driver that keeps shipping
-its own changes (see `CLAUDE.md`'s "Parity gaps beyond SQL text"); waiting
-for full parity before calling this release-ready meant an indefinite
-`beta` line chasing a moving target. `rc` is the checkpoint instead: gaps
-discovered after `1.0.0-rc.1` are tracked as issues/patches on the `rc`
-line (`rc.2`, `rc.3`, ...) rather than reasons to hold the channel back.
+`prerelease:beta`.** The `rc` line started while this repo still tracked the
+built-in driver, which kept shipping its own changes; waiting for full parity
+meant an indefinite `beta` line chasing a moving target. Gaps found since are
+fixed on the `rc` line (`rc.2`, `rc.3`, ...).
 
 | PR title type | Version impact |
 | --- | --- |
@@ -600,7 +682,7 @@ separate `workflow_run` workflow, so it also works on fork PRs without
 
 - **Language:** Rust (edition 2021)
 - **Database driver:** [tokio-postgres](https://crates.io/crates/tokio-postgres) + [deadpool-postgres](https://crates.io/crates/deadpool-postgres)
-- **TLS:** [rustls](https://crates.io/crates/rustls) via [tokio-postgres-rustls](https://crates.io/crates/tokio-postgres-rustls)
+- **TLS:** [rustls](https://crates.io/crates/rustls) with the [aws-lc-rs](https://crates.io/crates/aws-lc-rs) crypto provider (post-quantum `X25519MLKEM768` key exchange), via [tokio-postgres-rustls](https://crates.io/crates/tokio-postgres-rustls)
 - **Serialization:** serde + serde_json
 - **Async runtime:** tokio
 - **Protocol:** JSON-RPC 2.0 over stdio
