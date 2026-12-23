@@ -1,5 +1,64 @@
 # Changelog
 
+## [1.0.0-rc.18] — 2026-12-23
+
+### Added
+
+- PostgreSQL user management (#209) and the `user_management` capability:
+  list roles with their login and superuser flags, read and apply database,
+  schema and table privileges, and create, drop and change the password of a
+  role. Role memberships, column grants and default privileges are reported
+  as SQL. Read-only connections reject every change.
+- Server sessions (#250) and the `server_sessions` and
+  `server_session_blocking_chains` capabilities: list the server's sessions
+  from `pg_stat_activity`, cancel or terminate one, and report which session
+  blocks which through `pg_blocking_pids()`.
+- `execute_query` reports `column_sources` for its result columns (#254,
+  #256), so the host can edit the columns of a join result that come from a
+  table. A lookup that fails leaves the field out.
+
+### Changed
+
+- Query results are moved into their replies instead of being copied (#252,
+  #258). On a 100,000-row query with no limit, peak memory fell from about
+  625 to 185 MiB on the session path.
+- An `execute_query` result with no limit and at least 1,000 rows is written
+  to the host as it is encoded, in 64 KiB chunks, instead of being built in
+  memory first (#259, #264). The same 100,000-row query now peaks at about
+  50 MiB, and replies about 10–40% sooner. The rows are still read in full
+  first, so errors are reported as before.
+
+### Fixed
+
+- Linux x64 release binaries crashed with `SIGILL` on x86-64 CPUs without
+  AVX2 as soon as a connection used TLS, including the default `prefer`
+  (#244, #249). The bundled C crypto code is now built for baseline x86-64.
+- PostgreSQL 9.5 to 11 (#248, #253): queries named catalog columns or
+  functions these servers don't have, so selecting a schema, column lists,
+  table DDL, foreign keys and the truncate database operation failed.
+- Server sessions on 9.5 and 9.6 (#263, #265): a session waiting for a lock
+  now shows `active (Lock)` (9.5) or the wait event (9.6), and the Command
+  column shows the backend type, as on 10+, not the application name.
+- A blocking chain could end at a session the list did not show, such as an
+  autovacuum worker holding a lock a client waits on (#262, #266). The list
+  now includes any backend that blocks a waiting session.
+
+### Dependencies
+
+- rustls 0.23.48 → 0.23.49, with the crypto provider passed explicitly
+  (#255). TLS 1.3 now sends a classical key share alongside
+  `X25519MLKEM768`. tokio 1.54.1 → 1.54.2 (#245), serde 1.0.229 → 1.0.230
+  (#246).
+
+### Tests
+
+- An opt-in benchmark of the plugin over JSON-RPC (#251, #257), and a
+  benchmark workflow for Linux, Windows and macOS that runs on release PRs
+  and on demand (#261).
+- CI calls the version-dependent methods against PostgreSQL 9.5 to 12,
+  including a staged lock wait and an autovacuum blocker, and runs a TLS
+  connection under an emulated CPU without AVX2.
+
 ## [1.0.0-rc.17] — 2026-12-11
 
 ### Fixed
