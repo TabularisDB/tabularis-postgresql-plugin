@@ -4127,14 +4127,20 @@ fn server_sessions_and_blocking_chains_work_under_worker_starvation() {
             );
             let result = &resp["result"];
             assert_eq!(result["status"], json!("available"), "{result}");
-            let waiters: Vec<String> = result["waits"]
-                .as_array()
-                .expect("waits array")
+            let waits = result["waits"].as_array().expect("waits array");
+            let has_holder_edge = waits
                 .iter()
-                .filter(|w| w["blocking_session_id"] == json!(holder_pid))
+                .any(|w| w["blocking_session_id"] == json!(holder_pid));
+            // PostgreSQL queues row-lock waiters behind each other (w1 -> holder,
+            // w2 -> w1, w3 -> {w1, w2}, ...), so count distinct waiting sessions
+            // and check that the chain leads back to the holder.
+            let waiters: Vec<String> = waits
+                .iter()
                 .filter_map(|w| w["waiting_session_id"].as_str().map(str::to_string))
+                .collect::<HashSet<_>>()
+                .into_iter()
                 .collect();
-            if waiters.len() >= 4 {
+            if has_holder_edge && waiters.len() >= 4 {
                 break waiters;
             }
             assert!(
