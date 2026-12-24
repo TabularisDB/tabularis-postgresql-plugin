@@ -794,11 +794,51 @@ pub(crate) async fn get_pool_client(
 pub(crate) async fn oneshot_pool_client(
     params: &ConnectionParams,
 ) -> Result<deadpool_postgres::Object, String> {
-    let pool = build_oneshot_pool(params).await?;
-    match pool.get().await {
-        Ok(client) => Ok(client),
-        Err(e) => Err(format!("Connection failed: {}", format_pool_error(&e))),
+    oneshot_pool_client_with_code(params)
+        .await
+        .map_err(|e| e.message)
+}
+
+/// A failure to get a connection, with the SQLSTATE the server sent, if any.
+///
+/// The message is what [`oneshot_pool_client`] returns. The code lets a
+/// caller tell "this database does not exist" (3D000) or "no CONNECT
+/// privilege" (42501) apart from a bad password or an unreachable host, which
+/// [`crate::maintenance`] needs to decide whether another database is worth
+/// trying.
+#[derive(Debug)]
+pub(crate) struct ConnectError {
+    pub message: String,
+    pub code: Option<tokio_postgres::error::SqlState>,
+}
+
+/// The SQLSTATE of a `pool.get()` failure, when the server sent one. Same
+/// two shapes as [`format_pool_error`].
+fn pool_error_code(e: &deadpool_postgres::PoolError) -> Option<tokio_postgres::error::SqlState> {
+    use deadpool_postgres::HookError;
+    match e {
+        deadpool_postgres::PoolError::Backend(pg_err)
+        | deadpool_postgres::PoolError::PostCreateHook(HookError::Backend(pg_err)) => {
+            pg_err.code().cloned()
+        }
+        _ => None,
     }
+}
+
+/// [`oneshot_pool_client`], keeping the SQLSTATE of a failed connection.
+pub(crate) async fn oneshot_pool_client_with_code(
+    params: &ConnectionParams,
+) -> Result<deadpool_postgres::Object, ConnectError> {
+    let pool = build_oneshot_pool(params)
+        .await
+        .map_err(|message| ConnectError {
+            message,
+            code: None,
+        })?;
+    pool.get().await.map_err(|e| ConnectError {
+        message: format!("Connection failed: {}", format_pool_error(&e)),
+        code: pool_error_code(&e),
+    })
 }
 
 /// Drop pools that currently have no checked-out connections. Called

@@ -3,25 +3,33 @@
 use serde_json::{json, Value};
 
 use crate::client;
+use crate::maintenance;
 use crate::models::{inner_params, ConnectionParams};
 use crate::rpc::{error_response, ok_response};
 
 pub async fn get_databases(id: Value, params: &Value) -> Value {
-    let mut conn_params = ConnectionParams::from_value(inner_params(params));
-    // Must connect to 'postgres' maintenance DB to list all databases.
-    conn_params.database = Some("postgres".to_string());
-
-    match client::query_strings(
-        &conn_params,
-        "SELECT datname::text FROM pg_database WHERE datistemplate = false ORDER BY datname",
-        &[],
-        "datname",
-    )
-    .await
-    {
+    match list_databases(&ConnectionParams::from_value(inner_params(params))).await {
         Ok(databases) => ok_response(id, json!(databases)),
         Err(e) => error_response(id, -32603, &e),
     }
+}
+
+/// `pg_database` is shared by the whole cluster, so any database the user can
+/// connect to will do; see [`maintenance`] for which ones are tried.
+async fn list_databases(base_params: &ConnectionParams) -> Result<Vec<String>, String> {
+    let candidates = maintenance::maintenance_candidates(base_params.database.as_deref());
+    let client = maintenance::open(base_params, &candidates).await?;
+    let rows = client
+        .query_typed(
+            "SELECT datname::text FROM pg_database WHERE datistemplate = false ORDER BY datname",
+            &[],
+        )
+        .await
+        .map_err(|e| client::format_pg_error(&e))?;
+    Ok(rows
+        .iter()
+        .map(|r| r.try_get::<_, String>("datname").unwrap_or_default())
+        .collect())
 }
 
 pub async fn get_schemas(id: Value, params: &Value) -> Value {

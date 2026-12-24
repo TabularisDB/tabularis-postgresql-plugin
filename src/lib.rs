@@ -20,6 +20,7 @@ pub mod extract;
 #[cfg(test)]
 mod extract_tests;
 pub mod handlers;
+pub mod maintenance;
 pub mod models;
 pub mod rpc;
 pub mod session;

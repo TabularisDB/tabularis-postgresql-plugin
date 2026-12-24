@@ -3,6 +3,7 @@
 use serde_json::Value;
 
 use crate::client;
+use crate::maintenance;
 use crate::models::{inner_params, ConnectionParams};
 use crate::rpc::{error_response, ok_response};
 use crate::settings;
@@ -22,8 +23,7 @@ pub async fn initialize(id: Value, params: &Value) -> Value {
 
 /// Lightweight health check — verify we can reach the database.
 pub async fn ping(id: Value, params: &Value) -> Value {
-    let conn_params = ConnectionParams::from_value(inner_params(params));
-    match client::test_connection(&conn_params).await {
+    match check_connection(&ConnectionParams::from_value(inner_params(params))).await {
         Ok(()) => ok_response(id, Value::Null),
         Err(e) => error_response(id, -32603, &e),
     }
@@ -31,11 +31,27 @@ pub async fn ping(id: Value, params: &Value) -> Value {
 
 /// Full connection test with error reporting.
 pub async fn test_connection(id: Value, params: &Value) -> Value {
-    let conn_params = ConnectionParams::from_value(inner_params(params));
-    match client::test_connection(&conn_params).await {
+    match check_connection(&ConnectionParams::from_value(inner_params(params))).await {
         Ok(()) => ok_response(id, Value::Null),
         Err(e) => error_response(id, -32603, &e),
     }
+}
+
+/// Connect and run `SELECT 1`. A connection that names `postgres` gets a
+/// one-shot maintenance connection that may fall back to `template1` (see
+/// [`maintenance::test_may_fall_back`]), so "All databases" connections work
+/// on clusters with no `postgres` database. Any other database is tested on
+/// its own pool, as before.
+async fn check_connection(conn_params: &ConnectionParams) -> Result<(), String> {
+    if !maintenance::test_may_fall_back(conn_params.database.as_deref()) {
+        return client::test_connection(conn_params).await;
+    }
+    let client = maintenance::open(conn_params, &maintenance::default_candidates()).await?;
+    client
+        .query_typed_one("SELECT 1", &[])
+        .await
+        .map_err(|e| client::format_pg_error(&e))?;
+    Ok(())
 }
 
 /// Graceful shutdown — drain pools and exit.
