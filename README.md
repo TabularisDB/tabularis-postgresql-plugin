@@ -405,7 +405,8 @@ the same message as its `ROLLBACK`.
 
 ### Manual commit
 
-The plugin declares `manual_commit`, so a Tabularis editor tab can run in
+The plugin declares `manual_commit` (and `write_undo`, which lets Tabularis use
+such a session to offer an undo for MCP writes), so a Tabularis editor tab can run in
 Manual commit: its statements stay in one transaction until the user clicks
 Commit or Rollback (tabularis#1745).
 

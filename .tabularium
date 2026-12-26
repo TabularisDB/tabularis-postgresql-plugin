@@ -90,6 +90,7 @@
     "readonly": false,
     "read_only_queries": true,
     "manual_commit": true,
+    "write_undo": true,
     "no_connection_required": false,
     "serial_type": "SERIAL",
     "auto_increment_keyword": "",
