@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- The `write_undo` capability, so a Tabularis build that reads it can offer to
+  undo an approved MCP `UPDATE` or `DELETE` on PostgreSQL
+  (TabularisDB/tabularis#1845). Older builds ignore it.
+
 ## [1.0.0-rc.18] — 2026-12-23
 
 ### Added
