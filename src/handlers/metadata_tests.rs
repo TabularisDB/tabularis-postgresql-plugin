@@ -63,12 +63,12 @@ fn every_branch_selects_and_aliases_prokind_as_a_char_column() {
     }
 }
 
-/// Helper for the `build_table_ddl` tests: a `row_to_table_column`-shaped
-/// column object with the fields `build_table_ddl` reads.
+/// Helper for the `build_table_ddl` tests: a column object with the fields
+/// `build_table_ddl` reads.
 fn column(name: &str, data_type: &str, is_nullable: bool, is_pk: bool) -> Value {
     json!({
         "name": name,
-        "data_type": data_type,
+        "ddl_type": data_type,
         "is_nullable": is_nullable,
         "is_pk": is_pk,
         "is_auto_increment": false,
