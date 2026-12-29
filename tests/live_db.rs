@@ -2108,6 +2108,59 @@ fn get_table_ddl_reconstructs_create_table_from_a_live_table() {
 }
 
 #[test]
+fn get_table_ddl_recreates_every_column_with_its_type() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let mut run =
+        |query: &str| plugin.call_ok("execute_query", json!({ "params": params, "query": query }));
+    let cleanup = [
+        "DROP SCHEMA IF EXISTS live_db_ddl_types CASCADE",
+        "DROP TYPE IF EXISTS public.live_db_ddl_flag",
+    ];
+    for query in cleanup {
+        run(query);
+    }
+    for query in [
+        "CREATE SCHEMA live_db_ddl_types",
+        "CREATE TYPE public.live_db_ddl_flag AS ENUM ('on')",
+        "CREATE TYPE live_db_ddl_types.\"Big Mood\" AS ENUM ('sad', 'ok')",
+        "CREATE TYPE live_db_ddl_types.pair AS (a integer, b text)",
+        "CREATE DOMAIN live_db_ddl_types.positive AS integer CHECK (VALUE > 0)",
+        "CREATE TABLE live_db_ddl_types.t (\
+           tags text[], codes character varying(5)[], \
+           mood live_db_ddl_types.\"Big Mood\", moods live_db_ddl_types.\"Big Mood\"[], \
+           pair live_db_ddl_types.pair, score live_db_ddl_types.positive, \
+           flag public.live_db_ddl_flag, letter character(5), bits bit(8), \
+           name character varying(5), price numeric(10,2), at timestamp(3), \
+           span interval day to second(2), plain bpchar)",
+    ] {
+        run(query);
+    }
+    let types = "SELECT string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' \
+                 ORDER BY attnum) FROM pg_attribute \
+                 WHERE attrelid = 'live_db_ddl_types.t'::regclass AND attnum > 0";
+    let before = run(types)["rows"][0][0].clone();
+
+    let ddl = plugin.call_ok(
+        "get_table_ddl",
+        json!({ "params": params, "table": "t", "schema": "live_db_ddl_types" }),
+    );
+    let ddl = ddl.as_str().expect("get_table_ddl returns text");
+    // A dump is restored with another schema first on the search_path, where
+    // a bare name could mean a different type.
+    assert!(ddl.contains("public.live_db_ddl_flag"), "{ddl}");
+
+    let mut run =
+        |query: &str| plugin.call_ok("execute_query", json!({ "params": params, "query": query }));
+    run("DROP TABLE live_db_ddl_types.t");
+    run(ddl);
+    assert_eq!(run(types)["rows"][0][0], before, "{ddl}");
+    for query in cleanup {
+        run(query);
+    }
+}
+
+#[test]
 fn get_table_ddl_reports_an_error_for_a_missing_table() {
     let mut plugin = Plugin::spawn();
     let params = conn_params();

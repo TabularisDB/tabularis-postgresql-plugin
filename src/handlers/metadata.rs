@@ -136,13 +136,26 @@ async fn check_relkind(
         .and_then(|r| r.try_get::<_, String>("relkind").ok()))
 }
 
-/// Shared by `get_columns` and `get_table_ddl` — both need the same
-/// per-column metadata (name, type, nullability, PK membership, ...).
+/// Per-column metadata of a table, in `row_to_table_column`'s shape.
 async fn fetch_table_columns(
     conn_params: &ConnectionParams,
     table: &str,
     schema: &str,
 ) -> Result<Vec<Value>, String> {
+    let rows = fetch_table_column_rows(conn_params, table, schema).await?;
+    Ok(rows.iter().map(row_to_table_column).collect())
+}
+
+/// Shared by `get_columns` and `get_table_ddl` — both need the same
+/// per-column metadata (name, type, nullability, PK membership, ...).
+/// `ddl_type` is the type as `CREATE TABLE` accepts it: with its modifiers, and
+/// with its schema outside `pg_catalog`, which `format_type` leaves out for a
+/// type on the `search_path`.
+async fn fetch_table_column_rows(
+    conn_params: &ConnectionParams,
+    table: &str,
+    schema: &str,
+) -> Result<Vec<tokio_postgres::Row>, String> {
     let is_generated = is_generated_sql(client::server_version_num(conn_params).await?);
     let query = format!(
         r#"
@@ -168,6 +181,14 @@ async fn fetch_table_columns(
             d.description::text AS comment,
             {is_generated} AS is_generated,
             format_type(a.atttypid, a.atttypmod) AS full_type,
+            CASE
+                -- An array's element decides whether `format_type` adds the schema.
+                WHEN tn.nspname <> 'pg_catalog' AND pg_type_is_visible(
+                    CASE WHEN t.typlen = -1 AND t.typelem <> 0 THEN t.typelem ELSE t.oid END
+                )
+                    THEN quote_ident(tn.nspname) || '.'
+                ELSE ''
+            END || format_type(a.atttypid, a.atttypmod) AS ddl_type,
             (SELECT string_agg('''' || replace(e.enumlabel, '''', '''''') || '''', ',' ORDER BY e.enumsortorder)
              FROM pg_enum e
              JOIN pg_type t ON t.oid = e.enumtypid
@@ -193,6 +214,7 @@ async fn fetch_table_columns(
         JOIN pg_class pc ON pc.relnamespace = n.oid AND pc.relname = c.table_name
         JOIN pg_attribute a ON a.attrelid = pc.oid AND a.attname = c.column_name
         JOIN pg_type t ON t.oid = a.atttypid
+        JOIN pg_namespace tn ON tn.oid = t.typnamespace
         LEFT JOIN pg_description d
             ON d.objoid = pc.oid
             AND d.classoid = 'pg_class'::regclass
@@ -202,8 +224,7 @@ async fn fetch_table_columns(
     "#
     );
 
-    let rows = client::query_rows(conn_params, &query, &[&schema, &table]).await?;
-    Ok(rows.iter().map(row_to_table_column).collect())
+    client::query_rows(conn_params, &query, &[&schema, &table]).await
 }
 
 /// Fetch columns for a materialized view from `pg_attribute` (since
@@ -266,9 +287,10 @@ async fn fetch_materialized_view_columns(
 }
 
 /// DDL for an *existing* table, as used by the host's `dump_database` to
-/// write a schema-preserving dump. Mirrors the built-in driver's
-/// `get_table_ddl` byte-for-byte: name/type/`NOT NULL`/`PRIMARY KEY`
-/// reconstructed from column metadata — no defaults, indexes, or FKs.
+/// write a schema-preserving dump: name/type/`NOT NULL`/`PRIMARY KEY`
+/// reconstructed from column metadata — no defaults, indexes, or FKs. The
+/// built-in driver wrote `information_schema`'s type names here, which lose
+/// modifiers and aren't valid SQL for arrays and enums.
 pub async fn get_table_ddl(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
     let table = params.get("table").and_then(Value::as_str).unwrap_or("");
@@ -281,8 +303,8 @@ pub async fn get_table_ddl(id: Value, params: &Value) -> Value {
         return error_response(id, -32603, &e);
     }
 
-    let columns = match fetch_table_columns(&conn_params, table, schema).await {
-        Ok(columns) => columns,
+    let columns: Vec<Value> = match fetch_table_column_rows(&conn_params, table, schema).await {
+        Ok(rows) => rows.iter().map(ddl_column).collect(),
         Err(e) => return error_response(id, -32603, &e),
     };
 
@@ -322,9 +344,15 @@ async fn ensure_base_table(
     }
 }
 
+/// A column as `build_table_ddl` reads it.
+fn ddl_column(row: &tokio_postgres::Row) -> Value {
+    let mut column = row_to_table_column(row);
+    column["ddl_type"] = json!(row.try_get::<_, String>("ddl_type").ok());
+    column
+}
+
 /// Pure DDL-text builder, split out of `get_table_ddl` for unit testing
-/// without a live database. `columns` is the `row_to_table_column`-shaped
-/// JSON produced by `fetch_table_columns`.
+/// without a live database. `columns` comes from `ddl_column`.
 fn build_table_ddl(schema: &str, table: &str, columns: &[Value]) -> Result<String, String> {
     if columns.is_empty() {
         return Err(format!("Table {table} not found or empty"));
@@ -335,7 +363,7 @@ fn build_table_ddl(schema: &str, table: &str, columns: &[Value]) -> Result<Strin
 
     for col in columns {
         let name = col["name"].as_str().unwrap_or_default();
-        let data_type = col["data_type"].as_str().unwrap_or_default();
+        let data_type = col["ddl_type"].as_str().unwrap_or_default();
         let is_nullable = col["is_nullable"].as_bool().unwrap_or(false);
         let is_pk = col["is_pk"].as_bool().unwrap_or(false);
 
