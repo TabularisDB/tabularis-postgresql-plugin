@@ -621,6 +621,66 @@ fn row_to_foreign_key(r: &tokio_postgres::Row) -> Value {
     fk
 }
 
+const INDEXES_QUERY: &str = r#"
+    SELECT
+        i.relname AS index_name,
+        COALESCE(
+            a.attname::text,
+            pg_get_indexdef(ix.indexrelid, k.n::int, true)
+        ) AS column_name,
+        ix.indisunique AS is_unique,
+        ix.indisprimary AS is_primary,
+        k.n::int AS seq_in_index,
+        (k.attnum = 0) AS is_expression,
+        (ix.indpred IS NOT NULL) AS is_partial,
+        (NOT ix.indimmediate) AS is_deferrable
+    FROM
+        pg_class t
+        JOIN pg_namespace n ON t.relnamespace = n.oid
+        JOIN pg_index ix ON t.oid = ix.indrelid
+        JOIN pg_class i ON i.oid = ix.indexrelid
+        CROSS JOIN LATERAL unnest(string_to_array(ix.indkey::text, ' ')::int2[])
+            WITH ORDINALITY AS k(attnum, n)
+        LEFT JOIN pg_attribute a
+            ON a.attrelid = t.oid
+            AND a.attnum = k.attnum
+            AND k.attnum <> 0
+    WHERE
+        t.relkind IN ('r', 'm')
+        AND n.nspname = $1
+        AND t.relname = $2
+    ORDER BY
+        i.relname,
+        k.n
+"#;
+
+pub(crate) fn indexes_query() -> &'static str {
+    INDEXES_QUERY
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_index_json(
+    name: String,
+    column_name: String,
+    is_unique: bool,
+    is_primary: bool,
+    seq_in_index: i32,
+    is_expression: bool,
+    is_partial: bool,
+    is_deferrable: bool,
+) -> Value {
+    json!({
+        "name": name,
+        "column_name": column_name,
+        "is_unique": is_unique,
+        "is_primary": is_primary,
+        "seq_in_index": seq_in_index,
+        "is_expression": is_expression,
+        "is_partial": is_partial,
+        "is_deferrable": is_deferrable,
+    })
+}
+
 pub async fn get_indexes(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
     let table = params.get("table").and_then(Value::as_str).unwrap_or("");
@@ -629,38 +689,7 @@ pub async fn get_indexes(id: Value, params: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("public");
 
-    let query = r#"
-        SELECT
-            i.relname AS index_name,
-            COALESCE(
-                a.attname::text,
-                pg_get_indexdef(ix.indexrelid, k.n::int, true)
-            ) AS column_name,
-            ix.indisunique AS is_unique,
-            ix.indisprimary AS is_primary,
-            k.n::int AS seq_in_index,
-            (k.attnum = 0) AS is_expression
-        FROM
-            pg_class t
-            JOIN pg_namespace n ON t.relnamespace = n.oid
-            JOIN pg_index ix ON t.oid = ix.indrelid
-            JOIN pg_class i ON i.oid = ix.indexrelid
-            CROSS JOIN LATERAL unnest(string_to_array(ix.indkey::text, ' ')::int2[])
-                WITH ORDINALITY AS k(attnum, n)
-            LEFT JOIN pg_attribute a
-                ON a.attrelid = t.oid
-                AND a.attnum = k.attnum
-                AND k.attnum <> 0
-        WHERE
-            t.relkind IN ('r', 'm')
-            AND n.nspname = $1
-            AND t.relname = $2
-        ORDER BY
-            i.relname,
-            k.n
-    "#;
-
-    match client::query_rows(&conn_params, query, &[&schema, &table]).await {
+    match client::query_rows(&conn_params, indexes_query(), &[&schema, &table]).await {
         Ok(rows) => {
             let indexes: Vec<Value> = rows
                 .iter()
@@ -671,15 +700,19 @@ pub async fn get_indexes(id: Value, params: &Value) -> Value {
                     let is_primary: bool = r.try_get("is_primary").unwrap_or(false);
                     let seq_in_index: i32 = r.try_get("seq_in_index").unwrap_or(1);
                     let is_expression: bool = r.try_get("is_expression").unwrap_or(false);
+                    let is_partial: bool = r.try_get("is_partial").unwrap_or(false);
+                    let is_deferrable: bool = r.try_get("is_deferrable").unwrap_or(false);
 
-                    json!({
-                        "name": name,
-                        "column_name": column_name,
-                        "is_unique": is_unique,
-                        "is_primary": is_primary,
-                        "seq_in_index": seq_in_index,
-                        "is_expression": is_expression,
-                    })
+                    build_index_json(
+                        name,
+                        column_name,
+                        is_unique,
+                        is_primary,
+                        seq_in_index,
+                        is_expression,
+                        is_partial,
+                        is_deferrable,
+                    )
                 })
                 .collect();
             ok_response(id, json!(indexes))

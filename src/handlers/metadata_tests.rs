@@ -8,8 +8,8 @@
 //! `#[cfg(test)] #[path = "metadata_tests.rs"] mod metadata_tests;`.
 
 use super::{
-    build_table_ddl, column_default_value, is_generated_sql, routine_query_for_version,
-    top_level_fk_sql,
+    build_index_json, build_table_ddl, column_default_value, indexes_query, is_generated_sql,
+    routine_query_for_version, top_level_fk_sql,
 };
 use serde_json::{json, Map, Value};
 
@@ -378,4 +378,44 @@ fn the_top_level_foreign_key_filter_needs_postgresql_11() {
     for version in [90_525, 100_021, 109_999] {
         assert_eq!(top_level_fk_sql(version), "");
     }
+}
+
+#[test]
+fn indexes_query_selects_is_partial_and_is_deferrable() {
+    let sql = indexes_query();
+    assert!(
+        sql.contains("(ix.indpred IS NOT NULL) AS is_partial"),
+        "expected is_partial projection in indexes query: {sql}"
+    );
+    assert!(
+        sql.contains("(NOT ix.indimmediate) AS is_deferrable"),
+        "expected is_deferrable projection in indexes query: {sql}"
+    );
+}
+
+#[test]
+fn build_index_json_includes_partial_and_deferrable_flags() {
+    let entry = build_index_json(
+        "users_live_email".to_string(),
+        "email".to_string(),
+        true,
+        false,
+        1,
+        false,
+        true,
+        true,
+    );
+    assert_eq!(
+        entry,
+        json!({
+            "name": "users_live_email",
+            "column_name": "email",
+            "is_unique": true,
+            "is_primary": false,
+            "seq_in_index": 1,
+            "is_expression": false,
+            "is_partial": true,
+            "is_deferrable": true,
+        })
+    );
 }
